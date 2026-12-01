@@ -5,6 +5,13 @@ as it lands (see `.claude/CLAUDE.md` in the sibling crates for the habit).
 
 **Done**
 
+- **Filters and a mask in the one pass (0.3.14).** `Look::filters` adds blur,
+  sharpen, pixelate, edges (Sobel), deinterlace, shadows, highlights and a filmic
+  tone curve; `Look::mask` keeps a rectangle or ellipse (feathered, or inverted).
+  Each at its default is skipped, so a clip without filters still samples once.
+  `Look::tile` repeats the picture across and down its box. `Controls::pause(id)` and
+  `resume(id)` hold a film's picture and clock and go on from the same frame.
+
 - **Hold the last picture (0.3.13).** `Clip::hold_end(true)` keeps a video's
   last picture up when it ends, until stopped, instead of the clip going;
   `Controls::is_held(id)` says it has ended and is holding. Its sound is over.

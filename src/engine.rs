@@ -472,6 +472,8 @@ pub(crate) enum Command {
     Look(ClipId, Box<Look>, Duration),
     /// The clip's sound to this level (linear), over this long.
     Gain(ClipId, f32, Duration),
+    /// Hold the clip where it is (`true`) or let it go on; the answer says whether it could.
+    Pause(ClipId, bool, Sender<bool>),
     Snapshot(String, Sender<Result<Frame>>),
     SnapshotClip(ClipId, Sender<Result<Frame>>),
     Close,
@@ -765,6 +767,19 @@ impl Controls {
         self.is_running(id) && self.commands.send(Command::Look(id, Box::new(look), over)).is_ok()
     }
 
+    /// Holds a playing clip where it is: its picture stays up and its clock stands still, so
+    /// [`resume`](Controls::resume) goes on from the same frame. `false` for a clip that is not
+    /// running, a still, a film whose first picture is not up yet, or a clip with its own sound
+    /// ([`Clip::audio`]): that sound cannot hold yet, and the two would drift apart.
+    pub fn pause(&self, id: ClipId) -> bool {
+        self.is_running(id) && self.ask_pause(id, true)
+    }
+
+    /// Lets a clip held by [`pause`](Controls::pause) go on from where it stood.
+    pub fn resume(&self, id: ClipId) -> bool {
+        self.is_running(id) && self.ask_pause(id, false)
+    }
+
     /// Brings a playing clip's sound to `gain` (linear: 1 as the file is, 0
     /// silent) over `over`, from wherever it is. Heard within one of atome's
     /// buffers, as atome's `Scheduler::set_gain` is: what is queued but not yet
@@ -881,6 +896,12 @@ impl Controls {
             .map_err(|_| Error::Render {
                 reason: "the engine did not answer — is it running?".to_string(),
             })?
+    }
+
+    /// Sends a pause or resume and waits (up to a second) for whether it took.
+    fn ask_pause(&self, id: ClipId, paused: bool) -> bool {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.commands.send(Command::Pause(id, paused, reply)).is_ok() && answer.recv_timeout(Duration::from_secs(1)).unwrap_or(false)
     }
 
     /// Closes every output and ends the engine.
@@ -1251,6 +1272,13 @@ impl<W> Core<W> {
                     }
                     #[cfg(not(feature = "atome"))]
                     let _ = (id, gain, over);
+                }
+                Command::Pause(id, paused, reply) => {
+                    #[cfg(feature = "atome")]
+                    let own_sound = self.soundtracks.contains_key(&id);
+                    #[cfg(not(feature = "atome"))]
+                    let own_sound = false;
+                    let _ = reply.send(!own_sound && self.compositor.set_paused(&id.key(), paused));
                 }
                 Command::Snapshot(monitor, reply) => {
                     let _ = reply.send(self.snapshot(&monitor));

@@ -44,6 +44,16 @@ struct Uniforms {
     effects: vec4<f32>,
     // The background behind the picture, straight RGBA; alpha 0 is none.
     background: vec4<f32>,
+    // Blur radius (source pixels), sharpen amount, pixelate block, edges mix.
+    filters: vec4<f32>,
+    // Shadows, highlights, tone map mix, deinterlace (0 or 1).
+    tone: vec4<f32>,
+    // The mask's area in the box: left, top, right, bottom.
+    mask_area: vec4<f32>,
+    // The mask's shape (0 none, 1 rectangle, 2 ellipse), feather, invert, unused.
+    mask_shape: vec4<f32>,
+    // Tile counts across and down, unused, unused.
+    extra: vec4<f32>,
 }
 
 const MODE_RGBA: u32 = 0u;
@@ -73,6 +83,37 @@ fn chroma_key(rgb: vec3<f32>) -> f32 {
     let chroma = vec2<f32>((rgb.b - luma) / 1.8556, (rgb.r - luma) / 1.5748);
     let distance = length(chroma - settings.key.xy);
     return smoothstep(settings.key.z, settings.key.z + max(settings.key.w, 0.0001), distance);
+}
+
+// The picture at `coordinates`, as straight RGB and alpha. Level 0 explicitly,
+// so it can be called from the neighbour reads without uniformity rules.
+fn picture(coordinates: vec2<f32>) -> vec4<f32> {
+    if settings.mode == MODE_RGBA {
+        return textureSampleLevel(plane0, texture_sampler, coordinates, 0.0);
+    }
+    var yuv: vec3<f32>;
+    if settings.mode == MODE_PLANAR {
+        yuv = vec3<f32>(
+            textureSampleLevel(plane0, texture_sampler, coordinates, 0.0).r,
+            textureSampleLevel(plane1, texture_sampler, coordinates, 0.0).r,
+            textureSampleLevel(plane2, texture_sampler, coordinates, 0.0).r,
+        );
+    } else {
+        // NV12 and friends: chroma is interleaved in one two-channel plane.
+        let chroma = textureSampleLevel(plane1, texture_sampler, coordinates, 0.0).rg;
+        yuv = vec3<f32>(textureSampleLevel(plane0, texture_sampler, coordinates, 0.0).r, chroma.r, chroma.g);
+    }
+    let sample = vec4<f32>(yuv, 1.0);
+    return vec4<f32>(dot(settings.color0, sample), dot(settings.color1, sample), dot(settings.color2, sample), 1.0);
+}
+
+fn luma_of(rgb: vec3<f32>) -> f32 {
+    return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// A filmic curve (the Narkowicz ACES fit), for tone mapping.
+fn filmic(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 @fragment
@@ -107,6 +148,11 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         moved = vec2<f32>(0.5) + (moved - vec2<f32>(0.5)) / max(progress, 0.01);
     }
 
+    // Tiling repeats the picture within its box before the transform.
+    if settings.extra.x > 1.0 || settings.extra.y > 1.0 {
+        moved = fract(moved * settings.extra.xy);
+    }
+
     // The look's transform: crop, zoom, turn and flip, from the quad's unit
     // square to the picture's own texture coordinates.
     let quad_point = vec3<f32>(moved, 1.0);
@@ -126,38 +172,55 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         * step(coordinates.y, 1.0)
         * visible_w;
 
-    var color = vec3<f32>(0.0);
-    var alpha = 1.0;
+    // One source pixel, in texture coordinates.
+    let texel = 1.0 / vec2<f32>(textureDimensions(plane0));
 
-    if settings.mode == MODE_RGBA {
-        let texel = textureSample(plane0, texture_sampler, coordinates);
-        color = texel.rgb;
-        alpha = texel.a;
-    } else {
-        var yuv: vec3<f32>;
+    // Pixelate moves where the picture is read.
+    var at = coordinates;
+    let block = settings.filters.z;
+    if block > 1.0 {
+        let size = texel * block;
+        at = (floor(at / size) + vec2<f32>(0.5)) * size;
+    }
 
-        if settings.mode == MODE_PLANAR {
-            yuv = vec3<f32>(
-                textureSample(plane0, texture_sampler, coordinates).r,
-                textureSample(plane1, texture_sampler, coordinates).r,
-                textureSample(plane2, texture_sampler, coordinates).r,
-            );
-        } else {
-            // NV12 and friends: chroma is interleaved in one two-channel plane.
-            let chroma = textureSample(plane1, texture_sampler, coordinates).rg;
-            yuv = vec3<f32>(
-                textureSample(plane0, texture_sampler, coordinates).r,
-                chroma.r,
-                chroma.g,
-            );
+    let first = picture(at);
+    var color = first.rgb;
+    let alpha = first.a;
+
+    // Deinterlace: each line blended with the one above.
+    if settings.tone.w > 0.5 {
+        color = (color + picture(at - vec2<f32>(0.0, texel.y)).rgb) * 0.5;
+    }
+
+    // Blur: a 3x3 tent around the pixel, spread over the radius.
+    let radius = settings.filters.x;
+    if radius > 0.0 {
+        let spread = texel * max(radius * 0.5, 0.5);
+        var sum = color * 4.0;
+        sum += (picture(at + vec2<f32>(spread.x, 0.0)).rgb + picture(at - vec2<f32>(spread.x, 0.0)).rgb
+            + picture(at + vec2<f32>(0.0, spread.y)).rgb + picture(at - vec2<f32>(0.0, spread.y)).rgb) * 2.0;
+        sum += picture(at + spread).rgb + picture(at - spread).rgb
+            + picture(at + vec2<f32>(spread.x, -spread.y)).rgb + picture(at + vec2<f32>(-spread.x, spread.y)).rgb;
+        color = sum / 16.0;
+    }
+
+    // Sharpen and edges read the four neighbours one source pixel away.
+    let sharpen = settings.filters.y;
+    let edges = settings.filters.w;
+    if sharpen > 0.0 || edges > 0.0 {
+        let left = picture(at - vec2<f32>(texel.x, 0.0)).rgb;
+        let right = picture(at + vec2<f32>(texel.x, 0.0)).rgb;
+        let up = picture(at - vec2<f32>(0.0, texel.y)).rgb;
+        let down = picture(at + vec2<f32>(0.0, texel.y)).rgb;
+        if sharpen > 0.0 {
+            color = color + (color - (left + right + up + down) * 0.25) * sharpen;
         }
-
-        let sample = vec4<f32>(yuv, 1.0);
-        color = vec3<f32>(
-            dot(settings.color0, sample),
-            dot(settings.color1, sample),
-            dot(settings.color2, sample),
-        );
+        if edges > 0.0 {
+            let gx = luma_of(right) - luma_of(left);
+            let gy = luma_of(down) - luma_of(up);
+            let edge = clamp(length(vec2<f32>(gx, gy)) * 2.0, 0.0, 1.0);
+            color = mix(color, vec3<f32>(edge), edges);
+        }
     }
 
     // The key tests the picture as it came in, before any colour control.
@@ -176,11 +239,40 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     );
     graded = pow(max(graded, vec3<f32>(0.0)), vec3<f32>(settings.gamma));
 
+    // Shadows and highlights, weighted by how dark or bright the pixel is; then
+    // a filmic tone curve mixed in.
+    let level = clamp(luma_of(graded), 0.0, 1.0);
+    graded = graded + vec3<f32>(settings.tone.x * (1.0 - level) * (1.0 - level) * 0.5 + settings.tone.y * level * level * 0.5);
+    if settings.tone.z > 0.0 {
+        graded = mix(graded, filmic(max(graded, vec3<f32>(0.0)) * 1.6), settings.tone.z);
+    }
+
     // Vignette: darkens towards the corners of the box, the same pass.
     let corner = length((quad_coordinates - vec2<f32>(0.5)) * 2.0);
     graded = graded * (1.0 - settings.effects.z * smoothstep(0.4, 1.4, corner));
 
-    let final_alpha = alpha * settings.opacity * inside * key_alpha * revealed;
+    // The mask, in the box's coordinates: inside the area keeps the picture.
+    var kept = 1.0;
+    let shape = settings.mask_shape.x;
+    if shape > 0.5 {
+        let area = settings.mask_area;
+        let feather = max(settings.mask_shape.y, 0.0001);
+        if shape < 1.5 {
+            let inside_x = smoothstep(area.x - feather, area.x + feather, quad_coordinates.x) * (1.0 - smoothstep(area.z - feather, area.z + feather, quad_coordinates.x));
+            let inside_y = smoothstep(area.y - feather, area.y + feather, quad_coordinates.y) * (1.0 - smoothstep(area.w - feather, area.w + feather, quad_coordinates.y));
+            kept = inside_x * inside_y;
+        } else {
+            let center = (area.xy + area.zw) * 0.5;
+            let half = max((area.zw - area.xy) * 0.5, vec2<f32>(0.0001));
+            let distance = length((quad_coordinates - center) / half);
+            kept = 1.0 - smoothstep(1.0 - feather * 2.0, 1.0 + feather * 2.0, distance);
+        }
+        if settings.mask_shape.z > 0.5 {
+            kept = 1.0 - kept;
+        }
+    }
+
+    let final_alpha = alpha * settings.opacity * inside * key_alpha * revealed * kept;
 
     // The background fills the box behind the picture, so a faded picture shows
     // it. Composed premultiplied, as the blend state expects.

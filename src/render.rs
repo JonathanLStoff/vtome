@@ -185,6 +185,16 @@ struct Uniforms {
     effects: [f32; 4],
     /// The background behind the picture, straight RGBA.
     background: [f32; 4],
+    /// Blur, sharpen, pixelate, edges.
+    filters: [f32; 4],
+    /// Shadows, highlights, tone map, deinterlace.
+    tone: [f32; 4],
+    /// The mask's area in the box.
+    mask_area: [f32; 4],
+    /// The mask's shape, feather, invert.
+    mask_shape: [f32; 4],
+    /// Tile counts.
+    extra: [f32; 4],
 }
 
 /// The textures one frame lives in, and what shape they were made for.
@@ -519,6 +529,11 @@ impl Renderer {
                     _pad: [0.0; 2],
                     effects: look.effects,
                     background: look.background,
+                    filters: look.filters,
+                    tone: look.tone,
+                    mask_area: look.mask_area,
+                    mask_shape: look.mask_shape,
+                    extra: look.extra,
                 },
             ));
         }

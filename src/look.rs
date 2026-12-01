@@ -60,6 +60,67 @@ pub struct Look {
     pub background: [f32; 4],
     /// A transition in progress. See [`Transition`].
     pub transition: Transition,
+    /// Blur, sharpen, pixelate, edges, deinterlace and tone. [`Filters::default`] is none.
+    pub filters: Filters,
+    /// A shape outside which (or, inverted, inside which) the picture is transparent.
+    pub mask: Option<Mask>,
+    /// How many times the picture repeats across and down its box, 1 to 64.
+    /// `[1, 1]` is once.
+    pub tile: [f32; 2],
+}
+
+/// Per-pixel filters drawn in the same pass as the rest of the look. Each one
+/// at its default is skipped, so a clip without filters samples once.
+///
+/// Order: deinterlace and pixelate move where the picture is read; blur,
+/// sharpen and edges then read the neighbours; shadows, highlights and tone
+/// mapping come after the colour controls and gamma.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Filters {
+    /// Blur radius in source pixels, 0 to 32. 0 is none.
+    pub blur: f32,
+    /// Unsharp amount, 0 to 4. 0 is none.
+    pub sharpen: f32,
+    /// Block size in source pixels, 1 to 256. 1 or less is none.
+    pub pixelate: f32,
+    /// How much of the picture becomes its edges (Sobel), 0 to 1. 0 is none.
+    pub edges: f32,
+    /// Blends each line with the one above, hiding interlacing combs.
+    pub deinterlace: bool,
+    /// Lifts (positive) or crushes (negative) the dark parts, -1 to 1.
+    pub shadows: f32,
+    /// Lifts (positive) or pulls down (negative) the bright parts, -1 to 1.
+    pub highlights: f32,
+    /// How much of a filmic tone curve is mixed in, 0 to 1. 0 is none.
+    pub tone_map: f32,
+}
+
+impl Default for Filters {
+    fn default() -> Self {
+        Filters { blur: 0.0, sharpen: 0.0, pixelate: 1.0, edges: 0.0, deinterlace: false, shadows: 0.0, highlights: 0.0, tone_map: 0.0 }
+    }
+}
+
+/// The shape of a [`Mask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskShape {
+    /// Straight edges along the box.
+    Rectangle,
+    /// The ellipse inside the area.
+    Ellipse,
+}
+
+/// A shape, in fractions of the picture's box, that keeps the picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mask {
+    /// Rectangle or ellipse.
+    pub shape: MaskShape,
+    /// `[left, top, right, bottom]` as fractions of the box.
+    pub area: [f32; 4],
+    /// How far the edge fades, as a fraction of the box, 0 to 0.5.
+    pub feather: f32,
+    /// Keeps the outside instead.
+    pub invert: bool,
 }
 
 /// A transition the picture plays as it comes in or goes out.
@@ -124,6 +185,9 @@ impl Default for Look {
             vignette: 0.0,
             background: [0.0; 4],
             transition: Transition::default(),
+            filters: Filters::default(),
+            mask: None,
+            tile: [1.0, 1.0],
         }
     }
 }
@@ -145,6 +209,16 @@ pub(crate) struct Shaping {
     pub effects: [f32; 4],
     /// The background, straight RGBA.
     pub background: [f32; 4],
+    /// Blur radius, sharpen, pixelate block, edges.
+    pub filters: [f32; 4],
+    /// Shadows, highlights, tone map, deinterlace (0 or 1).
+    pub tone: [f32; 4],
+    /// The mask's area, `[left, top, right, bottom]` of the box.
+    pub mask_area: [f32; 4],
+    /// The mask's shape (0 none, 1 rectangle, 2 ellipse), feather, invert (0 or 1), unused.
+    pub mask_shape: [f32; 4],
+    /// Tile counts across and down, unused, unused.
+    pub extra: [f32; 4],
 }
 
 type Matrix3 = [[f64; 3]; 3];
@@ -359,6 +433,32 @@ impl Look {
                 0.0,
             ],
             background: self.background.map(|channel| if channel.is_finite() { channel.clamp(0.0, 1.0) } else { 0.0 }),
+            filters: [
+                within(self.filters.blur, 0.0, 32.0, 0.0) as f32,
+                within(self.filters.sharpen, 0.0, 4.0, 0.0) as f32,
+                within(self.filters.pixelate, 1.0, 256.0, 1.0) as f32,
+                within(self.filters.edges, 0.0, 1.0, 0.0) as f32,
+            ],
+            tone: [
+                within(self.filters.shadows, -1.0, 1.0, 0.0) as f32,
+                within(self.filters.highlights, -1.0, 1.0, 0.0) as f32,
+                within(self.filters.tone_map, 0.0, 1.0, 0.0) as f32,
+                if self.filters.deinterlace { 1.0 } else { 0.0 },
+            ],
+            mask_area: self.mask.map_or([0.0, 0.0, 1.0, 1.0], |mask| mask.area.map(|edge| within(edge, 0.0, 1.0, 0.0) as f32)),
+            mask_shape: match self.mask {
+                None => [0.0; 4],
+                Some(mask) => [
+                    match mask.shape {
+                        MaskShape::Rectangle => 1.0,
+                        MaskShape::Ellipse => 2.0,
+                    },
+                    within(mask.feather, 0.0, 0.5, 0.0) as f32,
+                    if mask.invert { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+            },
+            extra: [within(self.tile[0], 1.0, 64.0, 1.0) as f32, within(self.tile[1], 1.0, 64.0, 1.0) as f32, 0.0, 0.0],
         }
     }
 
@@ -398,6 +498,18 @@ impl Look {
             background: mix4(self.background, to.background),
             // A transition's kind switches at once; its progress runs over the ramp.
             transition: Transition { kind: to.transition.kind, progress: mix(self.transition.progress, to.transition.progress) },
+            filters: Filters {
+                blur: mix(self.filters.blur, to.filters.blur),
+                sharpen: mix(self.filters.sharpen, to.filters.sharpen),
+                pixelate: mix(self.filters.pixelate, to.filters.pixelate),
+                edges: mix(self.filters.edges, to.filters.edges),
+                deinterlace: to.filters.deinterlace,
+                shadows: mix(self.filters.shadows, to.filters.shadows),
+                highlights: mix(self.filters.highlights, to.filters.highlights),
+                tone_map: mix(self.filters.tone_map, to.filters.tone_map),
+            },
+            mask: to.mask,
+            tile: [mix(self.tile[0], to.tile[0]), mix(self.tile[1], to.tile[1])],
         }
     }
 }

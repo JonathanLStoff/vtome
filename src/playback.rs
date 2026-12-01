@@ -206,6 +206,25 @@ impl Playback {
         }
     }
 
+    /// Holds the film where it is (`true`) or lets it go on from there. Before its clock has
+    /// started there is nothing to hold yet, and `false` says so.
+    pub(crate) fn set_paused(&mut self, paused: bool) -> bool {
+        if !self.started {
+            return false;
+        }
+        match (paused, self.clock.is_playing()) {
+            (true, true) => self.clock.pause(),
+            (false, false) => self.clock.play(),
+            _ => {}
+        }
+        true
+    }
+
+    /// Whether the film is held.
+    pub(crate) fn is_paused(&self) -> bool {
+        self.started && !self.clock.is_playing()
+    }
+
     // Only `Viewer` reports on a single film.
     #[cfg_attr(not(all(feature = "window", not(any(target_os = "ios", target_os = "android")))), allow(dead_code))]
     pub(crate) fn toggle_pause(&mut self) {

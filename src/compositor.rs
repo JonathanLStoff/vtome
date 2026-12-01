@@ -200,6 +200,20 @@ impl Compositor {
         std::mem::take(&mut self.held)
     }
 
+    /// Holds a film where it is, or lets it go on: its picture stays up meanwhile. `false` for a
+    /// still, a missing source, or a film not started yet.
+    pub fn set_paused(&mut self, id: &str, paused: bool) -> bool {
+        match self.sources.get_mut(id).map(|source| &mut source.kind) {
+            Some(Kind::Video(playback)) => playback.set_paused(paused),
+            _ => false,
+        }
+    }
+
+    /// Whether the film `id` is held.
+    pub fn is_paused(&self, id: &str) -> bool {
+        matches!(self.sources.get(id).map(|source| &source.kind), Some(Kind::Video(playback)) if playback.is_paused())
+    }
+
     /// Removes a source and every layer, on every output, that showed it.
     /// Whether there was one.
     pub fn remove_source(&mut self, id: &str) -> bool {
