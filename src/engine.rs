@@ -468,8 +468,12 @@ pub(crate) enum Command {
     Stop(ClipId),
     /// To this opacity, over this long.
     Opacity(ClipId, f32, Duration),
+    /// Fade picture and soundtrack to zero over this long, then stop the clip.
+    FadeOut(ClipId, Duration),
     /// The clip's colour and transform, to this look over this long.
     Look(ClipId, Box<Look>, Duration),
+    /// Move to this look over `over` after waiting `delay`.
+    LookAfter(ClipId, Box<Look>, Duration, Duration),
     /// The clip's sound to this level (linear), over this long.
     Gain(ClipId, f32, Duration),
     /// Hold the clip where it is (`true`) or let it go on; the answer says whether it could.
@@ -497,6 +501,11 @@ pub(crate) struct Shared {
     /// What to run when a clip finishes ([`Controls::on_finished`]). Locked before `finished`
     /// wherever both are, so a callback is never missed between the two.
     waiters: Mutex<HashMap<ClipId, Vec<Waiter>>>,
+    /// Clips whose first picture has gone up.
+    first_frame: Mutex<HashSet<ClipId>>,
+    /// What to run when a clip shows its first picture ([`Controls::on_first_frame`]).
+    /// Locked before `first_frame` and `finished` wherever they meet.
+    ready_waiters: Mutex<HashMap<ClipId, Vec<ReadyWaiter>>>,
     closed: AtomicBool,
     /// Refreshes the engine has run.
     frames: AtomicU64,
@@ -510,8 +519,22 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// Run once when its clip finishes.
 type Waiter = Box<dyn FnOnce() + Send>;
+/// Run once when its clip shows its first picture (`true`) or finishes without one (`false`).
+type ReadyWaiter = Box<dyn FnOnce(bool) + Send>;
 
 impl Shared {
+    /// Marks `id` ready with its first picture and runs any waiters, outside the locks.
+    fn mark_ready(&self, id: ClipId) {
+        let waiting = {
+            let mut waiters = lock(&self.ready_waiters);
+            lock(&self.first_frame).insert(id);
+            waiters.remove(&id).unwrap_or_default()
+        };
+        for waiter in waiting {
+            waiter(true);
+        }
+    }
+
     /// Marks `id` finished and runs what was waiting for it, outside the locks.
     fn mark_finished(&self, id: ClipId) {
         let waiting = {
@@ -521,6 +544,10 @@ impl Shared {
         };
         for waiter in waiting {
             waiter();
+        }
+        let ready_waiting = lock(&self.ready_waiters).remove(&id).unwrap_or_default();
+        for waiter in ready_waiting {
+            waiter(false);
         }
     }
 }
@@ -760,11 +787,34 @@ impl Controls {
         self.is_running(id) && self.commands.send(Command::Opacity(id, opacity, over)).is_ok()
     }
 
+    /// Fades a playing clip's picture and sound to zero over `over` and then
+    /// stops it, as [`stop`](Self::stop) would: a stop that does not cut.
+    /// `Duration::ZERO` stops at once. `false` for a clip that is not running.
+    pub fn fade_out(&self, id: ClipId, over: Duration) -> bool {
+        if over.is_zero() {
+            return self.stop(id);
+        }
+        self.is_running(id) && self.commands.send(Command::FadeOut(id, over)).is_ok()
+    }
+
     /// Moves a playing clip's colour and transform to `look` over `over`, from
     /// wherever it is now; `Duration::ZERO` is from the next frame. The look
     /// holds until changed again. `false` for a clip that is not running.
     pub fn set_look(&self, id: ClipId, look: Look, over: Duration) -> bool {
         self.is_running(id) && self.commands.send(Command::Look(id, Box::new(look), over)).is_ok()
+    }
+
+    /// Moves a playing clip's colour and transform to `look` over `over` after
+    /// waiting `delay` from now. `Duration::ZERO` for `delay` behaves like
+    /// [`set_look`](Self::set_look); cancelled if the clip stops or an
+    /// immediate [`set_look`](Self::set_look) supersedes it. `false` for a
+    /// clip that is not running.
+    pub fn set_look_after(&self, id: ClipId, look: Look, delay: Duration, over: Duration) -> bool {
+        self.is_running(id)
+            && self
+                .commands
+                .send(Command::LookAfter(id, Box::new(look), delay, over))
+                .is_ok()
     }
 
     /// Holds a playing clip where it is: its picture stays up and its clock stands still, so
@@ -795,6 +845,57 @@ impl Controls {
     /// failed, or stopped.
     pub fn is_running(&self, id: ClipId) -> bool {
         lock(&self.shared.active).contains(&id)
+    }
+
+    /// Runs `then` once `id` has shown its first picture (`true`), or once it
+    /// finishes without ever showing one (`false`), or at once if either has
+    /// already happened. Keep it short: when triggered on playback, it runs on
+    /// the engine's thread.
+    pub fn on_first_frame(&self, id: ClipId, then: impl FnOnce(bool) + Send + 'static) {
+        let immediate = {
+            let mut waiters = lock(&self.shared.ready_waiters);
+            if lock(&self.shared.first_frame).contains(&id) {
+                Some(true)
+            } else if lock(&self.shared.finished).contains(&id) {
+                Some(false)
+            } else {
+                waiters.entry(id).or_default().push(Box::new(then));
+                return;
+            }
+        };
+        if let Some(ready) = immediate {
+            then(ready);
+        }
+    }
+
+    /// Waits up to `timeout` for `id`'s first picture to go up. Returns `true`
+    /// once it is up, or `false` if `id` finishes without showing one or
+    /// `timeout` elapses first.
+    pub fn wait_first_frame(&self, id: ClipId, timeout: Duration) -> bool {
+        let state = Arc::new((Mutex::new(None::<bool>), std::sync::Condvar::new()));
+        let signal = Arc::clone(&state);
+        self.on_first_frame(id, move |ready| {
+            *lock(&signal.0) = Some(ready);
+            signal.1.notify_all();
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let mut guard = lock(&state.0);
+        loop {
+            if let Some(ready) = *guard {
+                return ready;
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            let (next, result) = state
+                .1
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+            if result.timed_out() && guard.is_none() {
+                return false;
+            }
+        }
     }
 
     /// Runs `then` once `id` is over (ended, failed or stopped), on whichever
@@ -1124,10 +1225,20 @@ pub(crate) struct Core<W> {
     /// Soundtracks playing, by clip; dropping one stops it.
     #[cfg(feature = "atome")]
     soundtracks: HashMap<ClipId, crate::audio::Soundtrack>,
-    /// Opacity ramps under way, by clip: from, to, since when, and how long.
-    fades: HashMap<ClipId, (f32, f32, std::time::Instant, Duration)>,
+    /// Opacity ramps under way, by clip.
+    fades: HashMap<ClipId, Fade>,
     /// Look ramps under way, by clip: from, to, since when, and how long.
     looks: HashMap<ClipId, (Look, Look, std::time::Instant, Duration)>,
+    /// Look transitions queued to start at a future instant, by clip.
+    pending_looks: HashMap<ClipId, Vec<(std::time::Instant, Look, Duration)>>,
+}
+
+struct Fade {
+    from: f32,
+    to: f32,
+    since: std::time::Instant,
+    over: Duration,
+    then_stop: bool,
 }
 
 /// How far ahead a clip with sound is started, so its first samples can be
@@ -1186,6 +1297,7 @@ impl<W> Core<W> {
             soundtracks: HashMap::new(),
             fades: HashMap::new(),
             looks: HashMap::new(),
+            pending_looks: HashMap::new(),
         })
     }
 
@@ -1204,27 +1316,39 @@ impl<W> Core<W> {
         }
     }
 
-    /// Moves every opacity ramp on to now; a finished one is dropped.
+    /// Moves every opacity ramp on to now; a finished one is dropped (and stops its clip if requested).
     fn step_fades(&mut self) {
         let now = std::time::Instant::now();
-        let fades: Vec<(ClipId, f32, bool)> = self
+        let fades: Vec<(ClipId, f32, bool, bool)> = self
             .fades
             .iter()
-            .map(|(id, (from, to, since, over))| {
-                let done = over.is_zero() || now.duration_since(*since) >= *over;
-                let t = if done { 1.0 } else { now.duration_since(*since).as_secs_f32() / over.as_secs_f32() };
-                (*id, from + (to - from) * t, done)
+            .map(|(id, fade)| {
+                let done = fade.over.is_zero() || now.duration_since(fade.since) >= fade.over;
+                let t = if done {
+                    1.0
+                } else {
+                    now.duration_since(fade.since).as_secs_f32() / fade.over.as_secs_f32()
+                };
+                (*id, fade.from + (fade.to - fade.from) * t, done, fade.then_stop)
             })
             .collect();
-        for (id, opacity, done) in fades {
+        let mut to_stop = Vec::new();
+        for (id, opacity, done, then_stop) in fades {
             self.set_layer_opacity(&id.key(), opacity);
             if done {
                 self.fades.remove(&id);
+                if then_stop {
+                    to_stop.push(id);
+                }
             }
+        }
+        for id in to_stop {
+            self.stop_clip(id);
         }
     }
 
-    /// Moves every look ramp on to now; a finished one is dropped.
+    /// Moves every look ramp on to now; a finished one is dropped, and any due
+    /// delayed look starts from the current look.
     fn step_looks(&mut self) {
         let now = std::time::Instant::now();
         let steps: Vec<(ClipId, Look, bool)> = self
@@ -1241,6 +1365,50 @@ impl<W> Core<W> {
                 self.looks.remove(&id);
             }
         }
+
+        if self.pending_looks.is_empty() {
+            return;
+        }
+        let mut due: Vec<(ClipId, std::time::Instant, Look, Duration)> = Vec::new();
+        self.pending_looks.retain(|id, queued| {
+            let mut i = 0;
+            while i < queued.len() {
+                if queued[i].0 <= now {
+                    let (start_at, look, over) = queued.remove(i);
+                    due.push((*id, start_at, look, over));
+                } else {
+                    i += 1;
+                }
+            }
+            !queued.is_empty()
+        });
+        due.sort_by_key(|(_, start_at, _, _)| *start_at);
+        for (id, start_at, to, over) in due {
+            let from = self.compositor.look_of(&id.key());
+            let (t, done) = ramp_done(start_at, over, now);
+            self.compositor.set_look(&id.key(), from.toward(&to, t));
+            if done {
+                self.looks.remove(&id);
+            } else {
+                self.looks.insert(id, (from, to, start_at, over));
+            }
+        }
+    }
+
+    fn clear_clip(&mut self, id: ClipId) {
+        #[cfg(feature = "atome")]
+        self.soundtracks.remove(&id);
+        self.fades.remove(&id);
+        self.looks.remove(&id);
+        self.pending_looks.remove(&id);
+    }
+
+    fn stop_clip(&mut self, id: ClipId) {
+        self.compositor.remove_source(&id.key());
+        self.clear_clip(id);
+        lock(&self.shared.active).remove(&id);
+        lock(&self.shared.held).remove(&id);
+        self.shared.mark_finished(id);
     }
 
     /// One frame: take commands, move every clip on, draw every output, and
@@ -1252,18 +1420,54 @@ impl<W> Core<W> {
                 Command::Add(id, prepared) => self.place(id, *prepared),
                 Command::Stop(id) => {
                     self.compositor.remove_source(&id.key());
-                    #[cfg(feature = "atome")]
-                    self.soundtracks.remove(&id);
-                    self.fades.remove(&id);
-                    self.looks.remove(&id);
+                    self.clear_clip(id);
                 }
                 Command::Opacity(id, opacity, over) => {
                     let from = self.opacity_of(&id.key()).unwrap_or(opacity);
-                    self.fades.insert(id, (from, opacity, std::time::Instant::now(), over));
+                    self.fades.insert(
+                        id,
+                        Fade {
+                            from,
+                            to: opacity,
+                            since: std::time::Instant::now(),
+                            over,
+                            then_stop: false,
+                        },
+                    );
+                }
+                Command::FadeOut(id, over) => {
+                    let from = self.opacity_of(&id.key()).unwrap_or(1.0);
+                    self.fades.insert(
+                        id,
+                        Fade {
+                            from,
+                            to: 0.0,
+                            since: std::time::Instant::now(),
+                            over,
+                            then_stop: true,
+                        },
+                    );
+                    #[cfg(feature = "atome")]
+                    if let Some(soundtrack) = self.soundtracks.get(&id) {
+                        soundtrack.set_gain(0.0, over);
+                    }
                 }
                 Command::Look(id, look, over) => {
+                    self.pending_looks.remove(&id);
                     let from = self.compositor.look_of(&id.key());
                     self.looks.insert(id, (from, *look, std::time::Instant::now(), over));
+                }
+                Command::LookAfter(id, look, delay, over) => {
+                    if delay.is_zero() {
+                        self.pending_looks.remove(&id);
+                        let from = self.compositor.look_of(&id.key());
+                        self.looks.insert(id, (from, *look, std::time::Instant::now(), over));
+                    } else {
+                        self.pending_looks
+                            .entry(id)
+                            .or_default()
+                            .push((std::time::Instant::now() + delay, *look, over));
+                    }
                 }
                 Command::Gain(id, gain, over) => {
                     #[cfg(feature = "atome")]
@@ -1295,9 +1499,12 @@ impl<W> Core<W> {
 
         for finished in self.compositor.tick() {
             if let Some(id) = parse_key(&finished.id) {
-                self.fades.remove(&id);
-                self.looks.remove(&id);
                 self.finish(id, finished.error.map(|error| error.to_string()));
+            }
+        }
+        for key in self.compositor.take_started() {
+            if let Some(id) = parse_key(&key) {
+                self.shared.mark_ready(id);
             }
         }
         for key in self.compositor.take_held() {
@@ -1481,8 +1688,7 @@ impl<W> Core<W> {
     }
 
     fn finish(&mut self, id: ClipId, error: Option<String>) {
-        #[cfg(feature = "atome")]
-        self.soundtracks.remove(&id);
+        self.clear_clip(id);
         lock(&self.shared.active).remove(&id);
         lock(&self.shared.held).remove(&id);
         lock(&self.shared.ended).push(ClipEnded { id, error });

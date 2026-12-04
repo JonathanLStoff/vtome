@@ -39,6 +39,8 @@ pub struct Compositor {
     sources: HashMap<String, Source>,
     /// Films that ended holding their last picture since [`take_held`](Compositor::take_held).
     held: Vec<String>,
+    /// Sources whose first picture went up since [`take_started`](Compositor::take_started).
+    started: Vec<String>,
     outputs: Vec<Output>,
     /// Each source's look, by source id. A source without one is drawn as it is.
     looks: HashMap<String, Look>,
@@ -91,6 +93,7 @@ impl Compositor {
         Compositor {
             sources: HashMap::new(),
             held: Vec::new(),
+            started: Vec::new(),
             outputs: Vec::new(),
             looks: HashMap::new(),
             timeline,
@@ -174,8 +177,10 @@ impl Compositor {
     /// Adds a still under an id of the caller's choosing, replacing whatever
     /// had that id. It stays until removed, or for `frames` refreshes.
     pub fn insert_still(&mut self, id: impl Into<String>, frame: Frame, frames: Option<u64>) {
+        let id = id.into();
+        self.started.push(id.clone());
         self.sources.insert(
-            id.into(),
+            id,
             Source {
                 kind: Kind::Still {
                     frames_left: frames,
@@ -198,6 +203,11 @@ impl Compositor {
     /// The films that ended holding their last picture since this was last asked.
     pub fn take_held(&mut self) -> Vec<String> {
         std::mem::take(&mut self.held)
+    }
+
+    /// Sources whose first picture went up since this was last asked.
+    pub fn take_started(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.started)
     }
 
     /// Holds a film where it is, or lets it go on: its picture stays up meanwhile. `false` for a
@@ -324,6 +334,9 @@ impl Compositor {
             match &mut source.kind {
                 Kind::Video(playback) => match playback.tick() {
                     Ok(Tick::Show(frame)) => {
+                        if source.showing.is_none() {
+                            self.started.push(id.clone());
+                        }
                         source.showing = Some(frame);
                         source.generation += 1;
                     }

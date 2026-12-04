@@ -5,6 +5,14 @@ as it lands (see `.claude/CLAUDE.md` in the sibling crates for the habit).
 
 **Done**
 
+- **First-frame and fade-out without polling (0.3.15).** `Controls::wait_first_frame(id,
+  timeout)` and `Controls::on_first_frame(id, then)` report when a clip's first picture goes
+  up (or it ends without one). `Controls::fade_out(id, over)` fades picture and soundtrack to
+  zero and then stops the clip; `Controls::set_look_after(id, look, delay, over)` starts a look
+  transition later, on the engine's clock. Callers no longer need snapshot polling or
+  sleeping threads for these. `Compositor::take_started` lists sources whose first picture
+  went up.
+
 - **Filters and a mask in the one pass (0.3.14).** `Look::filters` adds blur,
   sharpen, pixelate, edges (Sobel), deinterlace, shadows, highlights and a filmic
   tone curve; `Look::mask` keeps a rectangle or ellipse (feathered, or inverted).
