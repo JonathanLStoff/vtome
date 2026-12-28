@@ -40,6 +40,9 @@ pub struct VideoSource {
     /// Track ID for the video stream.
     video_track_id: u32,
 
+    /// How the track asks to be turned. The pictures handed out are turned already.
+    rotation: crate::media::Rotation,
+
     /// How long one frame lasts, where the file says.
     frame_duration: Option<Duration>,
 
@@ -125,6 +128,7 @@ impl VideoSource {
                 what: format!("{}: no video track in it", path.display()),
             })?;
         let video_track_id = video_track.id;
+        let rotation = video_track.rotation;
         let frame_duration = video_track
             .frame_rate
             .map(|rate| rate.frame_duration())
@@ -150,6 +154,7 @@ impl VideoSource {
             demuxer,
             decoder,
             video_track_id,
+            rotation,
             frame_duration,
             frame_queue: VecDeque::with_capacity(QUEUE),
             plugins: Vec::new(),
@@ -244,6 +249,25 @@ impl VideoSource {
         self.at_out = false;
         self.last_raw = None;
         self.seek(origin + start)
+    }
+
+    /// Starts the first pass at `position` instead of at the section's start,
+    /// measured like it from the first picture. Later passes start at the
+    /// section's start. A `position` before that changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// A `position` at or after the section's end, and whatever seeking
+    /// refuses.
+    pub fn start_first_pass_at(&mut self, position: Duration) -> Result<()> {
+        if position <= self.section_start {
+            return Ok(());
+        }
+        if self.section_end.is_some_and(|end| position >= end) {
+            return Err(Error::unsupported(format!("the first pass cannot start at {position:?}, at or after the section's end")));
+        }
+        let origin = self.origin()?;
+        self.seek(origin + position)
     }
 
     /// How long one pass of the section lasts, where that is known yet: to
@@ -490,6 +514,9 @@ impl VideoSource {
 
         self.last_raw = Some(frame.pts());
         let mut frame = if self.pass_offset.is_zero() { frame } else { frame.with_pts(frame.pts() + self.pass_offset) };
+        if self.rotation != crate::media::Rotation::None {
+            frame = frame.rotated(self.rotation)?;
+        }
         for plugin in &mut self.plugins {
             frame = plugin.process(frame)?;
         }

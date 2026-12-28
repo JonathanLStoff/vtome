@@ -58,11 +58,12 @@ impl Soundtrack {
         start: Duration,
         end: Option<Duration>,
         looping: bool,
+        first_from: Duration,
     ) -> Result<Self> {
         // Opened here, on the caller's thread, so a file atome cannot read (or
         // cannot seek in, for a section) is an error now. The feeder opens its
         // own.
-        section(source, start, end, looping)?;
+        section(source, start, end, looping, first_from)?;
 
         let voice = scheduler.new_voice();
         let stop = Arc::new(AtomicBool::new(false));
@@ -72,7 +73,7 @@ impl Soundtrack {
 
             std::thread::Builder::new()
                 .name("vtome-soundtrack".to_string())
-                .spawn(move || feed(&source, &scheduler, voice, at, start, end, looping, &stop))
+                .spawn(move || feed(&source, &scheduler, voice, at, start, end, looping, first_from, &stop))
                 .map_err(|error| Error::unsupported(format!("no thread for a soundtrack: {error}")))?
         };
 
@@ -124,8 +125,9 @@ fn open(source: &SoundSource) -> Result<Box<dyn atome::import::AudioStream<f32>>
 }
 
 /// `source`'s audio from `start` to `end`, looping or not, as frames of its
-/// own rate.
-fn section(source: &SoundSource, start: Duration, end: Option<Duration>, looping: bool) -> Result<atome::import::Section<f32>> {
+/// own rate. The first pass starts at `first_from`, where that is later than
+/// `start`.
+fn section(source: &SoundSource, start: Duration, end: Option<Duration>, looping: bool, first_from: Duration) -> Result<atome::import::Section<f32>> {
     let stream = open(source)?;
     let rate = f64::from(stream.sample_rate());
     let frames = |time: Duration| (time.as_secs_f64() * rate).round() as u64;
@@ -133,7 +135,12 @@ fn section(source: &SoundSource, start: Duration, end: Option<Duration>, looping
         SoundSource::Path(path) => path.display().to_string(),
         SoundSource::Reader(_, name) => name.clone(),
     };
-    atome::import::Section::new(stream, frames(start), end.map(frames), looping).map_err(|error| no_audio(&name, error))
+    let mut section = atome::import::Section::new(stream, frames(start), end.map(frames), looping).map_err(|error| no_audio(&name, error))?;
+    let lead = frames(first_from).saturating_sub(frames(start));
+    if lead > 0 {
+        section.seek(lead).map_err(|error| no_audio(&name, error))?;
+    }
+    Ok(section)
 }
 
 fn no_audio(name: &str, error: impl std::fmt::Display) -> Error {
@@ -151,6 +158,7 @@ fn feed(
     start: Duration,
     end: Option<Duration>,
     looping: bool,
+    first_from: Duration,
     stop: &AtomicBool,
 ) {
     let channels = usize::from(scheduler.channels().max(1));
@@ -159,7 +167,7 @@ fn feed(
     let lead = index_at(LEAD);
 
     let mut index = index_at(at);
-    let Ok(mut stream) = section(source, start, end, looping) else {
+    let Ok(mut stream) = section(source, start, end, looping, first_from) else {
         return;
     };
 
@@ -224,7 +232,7 @@ mod tests {
             return;
         };
 
-        let result = Soundtrack::start(&SoundSource::Path(SILENT.into()), output.scheduler(), Duration::ZERO, Duration::ZERO, None, false);
+        let result = Soundtrack::start(&SoundSource::Path(SILENT.into()), output.scheduler(), Duration::ZERO, Duration::ZERO, None, false, Duration::ZERO);
         assert!(matches!(result, Err(Error::Unsupported { .. })), "the fixture has no audio");
     }
 
@@ -249,7 +257,7 @@ mod tests {
         }
 
         let soundtrack =
-            Soundtrack::start(&SoundSource::Path(path.clone()), output.scheduler(), Duration::from_millis(100), Duration::ZERO, None, false).unwrap();
+            Soundtrack::start(&SoundSource::Path(path.clone()), output.scheduler(), Duration::from_millis(100), Duration::ZERO, None, false, Duration::ZERO).unwrap();
         std::thread::sleep(Duration::from_millis(50));
 
         // With the stream never built the clock stands at zero, so the feeder

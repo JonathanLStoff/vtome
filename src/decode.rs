@@ -255,7 +255,30 @@ pub fn backends_for(encoding: Encoding) -> Vec<Backend> {
 /// platform that would have handled it — the two ways this fails are not the
 /// same problem and should not read alike.
 pub fn open(config: &DecoderConfig) -> Result<Box<dyn Decoder>> {
-    open_with(config, Hardware::Prefer)
+    open_with(config, playback_hardware())
+}
+
+static PLAYBACK_HARDWARE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Choose whether [`open`], and so every clip opened from now on, may decode in
+/// hardware. [`Hardware::Prefer`] until told otherwise; clips already open keep
+/// the decoder they have.
+pub fn set_playback_hardware(hardware: Hardware) {
+    let kept = match hardware {
+        Hardware::Prefer => 0,
+        Hardware::Require => 1,
+        Hardware::Off => 2,
+    };
+    PLAYBACK_HARDWARE.store(kept, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What [`set_playback_hardware`] last chose.
+pub fn playback_hardware() -> Hardware {
+    match PLAYBACK_HARDWARE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Hardware::Require,
+        2 => Hardware::Off,
+        _ => Hardware::Prefer,
+    }
 }
 
 /// [`open`], with a say in whether the decoder runs in hardware.

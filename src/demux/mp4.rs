@@ -131,7 +131,7 @@ impl Mp4Demuxer {
                 frame_rate,
                 bit_depth,
                 color,
-                Rotation::None,
+                turned(track.trak.tkhd.matrix.a, track.trak.tkhd.matrix.b),
                 duration,
                 extra_data,
             ));
@@ -162,6 +162,11 @@ impl Mp4Demuxer {
             cursors,
         })
     }
+}
+
+/// The quarter turn a track header's matrix asks for, from the first two of its numbers. A mirror image is left as it is.
+fn turned(a: i32, b: i32) -> Rotation {
+    Rotation::from_degrees(f64::from(b).atan2(f64::from(a)).to_degrees().round() as i32)
 }
 
 /// The SPS and PPS, rebuilt into an `avcC`-shaped record.

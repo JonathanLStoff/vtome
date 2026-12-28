@@ -219,6 +219,15 @@ impl Compositor {
         }
     }
 
+    /// Lets a held film go on once the timeline reaches `at`: its picture stays up until then.
+    /// `false` as [`set_paused`](Self::set_paused).
+    pub fn resume_at(&mut self, id: &str, at: std::time::Duration) -> bool {
+        match self.sources.get_mut(id).map(|source| &mut source.kind) {
+            Some(Kind::Video(playback)) => playback.resume_at(at),
+            _ => false,
+        }
+    }
+
     /// Whether the film `id` is held.
     pub fn is_paused(&self, id: &str) -> bool {
         matches!(self.sources.get(id).map(|source| &source.kind), Some(Kind::Video(playback)) if playback.is_paused())
@@ -710,7 +719,7 @@ mod tests {
     use super::*;
     use crate::color::ColorSpace;
     use crate::frame::PixelFormat;
-    use crate::geometry::Rect;
+    use crate::geometry::{Fit, Rect};
     use crate::output::Output;
     use crate::output_layer::OutputLayer;
     use std::time::Duration;
@@ -880,6 +889,31 @@ mod tests {
             assert_eq!(pixel(&pixels, 64, 8, 8), [255, 0, 0, 255]);
             assert_eq!(pixel(&pixels, 64, 56, 56), [255, 0, 0, 255]);
             assert_eq!(pixel(&pixels, 64, 32, 32)[3], 0);
+        }
+
+        #[test]
+        fn a_cropped_zoomed_or_tiled_picture_stays_in_its_box() {
+            let Some((gpu, renderer)) = gpu() else { return };
+
+            for look in [
+                Look { crop: [0.0, 0.25, 1.0, 0.75], ..Look::default() },
+                Look { zoom: 2.0, ..Look::default() },
+                Look { tile: [2.0, 2.0], ..Look::default() },
+            ] {
+                let mut comp = Compositor::new();
+                comp.insert_still("red", solid([255, 0, 0, 255]), None);
+                comp.set_look("red", look);
+                let mut output = Output::new(64, 64).with_transparent_background();
+                output.add_layer(OutputLayer::new("red", Rect::new(16.0, 16.0, 32.0, 32.0)).with_fit(Fit::Stretch));
+                comp.add_output(output);
+
+                let pixels = comp.render_output_to_rgba(0, &gpu, &renderer, 64, 64).unwrap();
+
+                assert_eq!(pixel(&pixels, 64, 32, 32), [255, 0, 0, 255], "{look:?}");
+                for (x, y) in [(32, 12), (32, 52), (12, 32), (52, 32)] {
+                    assert_eq!(pixel(&pixels, 64, x, y)[3], 0, "{x},{y} {look:?}");
+                }
+            }
         }
 
         /// A background image fills the output the way a wallpaper does.

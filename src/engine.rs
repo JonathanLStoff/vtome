@@ -179,6 +179,7 @@ pub struct Clip {
     hold_end: bool,
     start_at: Option<Duration>,
     in_point: Duration,
+    first_from: Duration,
     out_point: Option<Duration>,
     audio: Option<AudioMedia>,
     look: Look,
@@ -281,6 +282,7 @@ impl Clip {
             hold_end: false,
             start_at: None,
             in_point: Duration::ZERO,
+            first_from: Duration::ZERO,
             out_point: None,
             audio: None,
             look: Look::default(),
@@ -394,6 +396,16 @@ impl Clip {
         self
     }
 
+    /// Where the first pass starts, sound and all: this far after the film's
+    /// first picture, like the [in point](Clip::in_point). A
+    /// [looping](Clip::looping) video goes back to the in point after it, so
+    /// this is a start part-way through the loop. Before the in point it
+    /// changes nothing. Stills ignore it.
+    pub fn first_from(mut self, position: Duration) -> Self {
+        self.first_from = position;
+        self
+    }
+
     /// Puts a video's first frame on screen exactly when the engine's
     /// timeline reaches `position`, and nothing before then. By default a
     /// video starts as soon as its first picture is up.
@@ -448,6 +460,9 @@ pub(crate) struct Prepared {
     looping: bool,
     hold_end: bool,
     start_at: Option<Duration>,
+    /// Where the first pass starts, if later than the section does.
+    #[cfg_attr(not(feature = "atome"), allow(dead_code))]
+    first_from: Duration,
     /// The part of the film played, from its first picture, as the source
     /// was set to it: its sound plays the same part.
     #[cfg_attr(not(feature = "atome"), allow(dead_code))]
@@ -478,6 +493,8 @@ pub(crate) enum Command {
     Gain(ClipId, f32, Duration),
     /// Hold the clip where it is (`true`) or let it go on; the answer says whether it could.
     Pause(ClipId, bool, Sender<bool>),
+    /// Let a held clip go on once the timeline gets here; the answer says whether it could.
+    ResumeAt(ClipId, Duration, Sender<bool>),
     Snapshot(String, Sender<Result<Frame>>),
     SnapshotClip(ClipId, Sender<Result<Frame>>),
     Close,
@@ -661,12 +678,11 @@ impl Controls {
         let mut cut = |source: &mut VideoSource| -> Result<()> {
             let length = source.info().duration;
             let out = clip.out_point.or_else(|| (clip.looping && !length.is_zero()).then_some(length));
-            if clip.in_point.is_zero() && out.is_none() {
-                return Ok(());
+            if !clip.in_point.is_zero() || out.is_some() {
+                source.set_section(clip.in_point, out, clip.looping)?;
+                section = (clip.in_point, out);
             }
-            source.set_section(clip.in_point, out, clip.looping)?;
-            section = (clip.in_point, out);
-            Ok(())
+            source.start_first_pass_at(clip.first_from)
         };
 
         let content = match clip.media {
@@ -726,6 +742,7 @@ impl Controls {
             looping: clip.looping,
             hold_end: clip.hold_end,
             start_at: clip.start_at,
+            first_from: clip.first_from,
             section,
             soundtrack,
         };
@@ -828,6 +845,14 @@ impl Controls {
     /// Lets a clip held by [`pause`](Controls::pause) go on from where it stood.
     pub fn resume(&self, id: ClipId) -> bool {
         self.is_running(id) && self.ask_pause(id, false)
+    }
+
+    /// [`resume`](Controls::resume), but going on when the engine's timeline
+    /// reaches `position`: the picture stands still until then. With
+    /// [`Audio::atome`] a sound scheduled for the same moment goes on with it,
+    /// as for [`Clip::start_at`]. A `position` already past resumes at once.
+    pub fn resume_at(&self, id: ClipId, position: Duration) -> bool {
+        self.is_running(id) && self.ask_whether(|reply| Command::ResumeAt(id, position, reply))
     }
 
     /// Brings a playing clip's sound to `gain` (linear: 1 as the file is, 0
@@ -1001,8 +1026,12 @@ impl Controls {
 
     /// Sends a pause or resume and waits (up to a second) for whether it took.
     fn ask_pause(&self, id: ClipId, paused: bool) -> bool {
+        self.ask_whether(|reply| Command::Pause(id, paused, reply))
+    }
+
+    fn ask_whether(&self, command: impl FnOnce(std::sync::mpsc::Sender<bool>) -> Command) -> bool {
         let (reply, answer) = std::sync::mpsc::channel();
-        self.commands.send(Command::Pause(id, paused, reply)).is_ok() && answer.recv_timeout(Duration::from_secs(1)).unwrap_or(false)
+        self.commands.send(command(reply)).is_ok() && answer.recv_timeout(Duration::from_secs(1)).unwrap_or(false)
     }
 
     /// Closes every output and ends the engine.
@@ -1484,6 +1513,9 @@ impl<W> Core<W> {
                     let own_sound = false;
                     let _ = reply.send(!own_sound && self.compositor.set_paused(&id.key(), paused));
                 }
+                Command::ResumeAt(id, position, reply) => {
+                    let _ = reply.send(self.compositor.resume_at(&id.key(), position));
+                }
                 Command::Snapshot(monitor, reply) => {
                     let _ = reply.send(self.snapshot(&monitor));
                 }
@@ -1668,7 +1700,7 @@ impl<W> Core<W> {
             .unwrap_or_else(|| self.compositor.clock().position() + PREROLL);
         let (start, end) = prepared.section;
 
-        match crate::audio::Soundtrack::start(source, scheduler.clone(), at, start, end, prepared.looping) {
+        match crate::audio::Soundtrack::start(source, scheduler.clone(), at, start, end, prepared.looping, prepared.first_from) {
             Ok(soundtrack) => {
                 self.soundtracks.insert(id, soundtrack);
             }

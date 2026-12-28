@@ -89,15 +89,15 @@ impl Playback {
         &mut self.source
     }
 
-    /// The picture's size as stored, known before anything decodes. Not as
-    /// rotated: the renderer draws the planes as they are.
+    /// The picture's size as shown, known before anything decodes. The source
+    /// turns the pictures themselves.
     // Only `Viewer` reports on a single film.
     #[cfg_attr(not(all(feature = "window", not(any(target_os = "ios", target_os = "android")))), allow(dead_code))]
     pub(crate) fn size(&self) -> (u32, u32) {
         self.source
             .info()
             .video()
-            .map_or((1, 1), |track| (track.width, track.height))
+            .map_or((1, 1), |track| track.display_size())
     }
 
     /// Presented, dropped, and repeated, as [`Pacing`] counts them.
@@ -218,6 +218,14 @@ impl Playback {
             _ => {}
         }
         true
+    }
+
+    /// Lets a held film go on once its timeline reaches `at`. `false` if its clock has not started.
+    pub(crate) fn resume_at(&mut self, at: Duration) -> bool {
+        if self.started {
+            self.clock.play_at(at);
+        }
+        self.started
     }
 
     /// Whether the film is held.

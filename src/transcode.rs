@@ -35,7 +35,7 @@ use crate::encode::{self, Backend, Encoder, EncoderConfig, Level};
 use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::identify::{Container, Encoding};
-use crate::media::{Packet, Rational};
+use crate::media::{Packet, Rational, Rotation};
 use crate::mux::{self, Muxer, Storage, VideoTrack};
 
 /// How to write a file.
@@ -233,9 +233,10 @@ pub fn plan(input: impl AsRef<Path>, settings: &Settings) -> Result<(Encoding, u
         .ok_or_else(|| no_video(input.as_ref()))?;
 
     let encoding = choose_encoding(settings)?;
+    let (shown_width, shown_height) = track.display_size();
     let (width, height) = output_size(
-        track.width,
-        track.height,
+        shown_width,
+        shown_height,
         frame_rate_of(track.frame_rate),
         encoding,
         settings,
@@ -314,6 +315,8 @@ struct Pipeline<'a> {
     demuxer: Box<dyn crate::demux::Demuxer>,
     decoder: Box<dyn crate::decode::Decoder>,
     track_id: u32,
+    /// Baked into the pictures: what is written says nothing about turning them.
+    rotation: Rotation,
     encoding: Encoding,
     frame_rate: Rational,
     width: u32,
@@ -350,7 +353,8 @@ impl<'a> Pipeline<'a> {
 
         let encoding = choose_encoding(settings)?;
         let frame_rate = frame_rate_of(track.frame_rate);
-        let (width, height) = output_size(track.width, track.height, frame_rate, encoding, settings);
+        let (shown_width, shown_height) = track.display_size();
+        let (width, height) = output_size(shown_width, shown_height, frame_rate, encoding, settings);
 
         let total = (!track.duration.is_zero() && track.frame_rate.is_some())
             .then(|| (track.duration.as_secs_f64() * frame_rate.as_f64()).round() as u64)
@@ -361,6 +365,7 @@ impl<'a> Pipeline<'a> {
             demuxer,
             decoder,
             track_id: track.id,
+            rotation: track.rotation,
             encoding,
             frame_rate,
             width,
@@ -441,6 +446,7 @@ impl<'a> Pipeline<'a> {
     fn picture(&mut self, frame: Frame, progress: &mut impl FnMut(Progress)) -> Result<()> {
         let origin = *self.origin.get_or_insert(frame.pts());
 
+        let frame = frame.rotated(self.rotation)?;
         let frame = if (frame.width(), frame.height()) == (self.width, self.height) {
             frame
         } else {

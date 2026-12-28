@@ -57,6 +57,7 @@ mod sys {
     pub const BUFFER_FLAG_END_OF_STREAM: u32 = 4;
     pub const INFO_TRY_AGAIN_LATER: isize = -1;
     pub const INFO_OUTPUT_FORMAT_CHANGED: isize = -2;
+    pub const INFO_OUTPUT_BUFFERS_CHANGED: isize = -3;
 
     /// `COLOR_FormatYUV420SemiPlanar`: NV12.
     pub const COLOR_NV12: i32 = 21;
@@ -241,8 +242,11 @@ impl Codec {
             // SAFETY: a started codec.
             let index = unsafe { sys::AMediaCodec_dequeueInputBuffer(self.codec, 10_000) };
 
-            if index < 0 {
+            if index == sys::INFO_TRY_AGAIN_LATER {
                 return Ok(false);
+            }
+            if index < 0 {
+                return Err(stopped(index));
             }
 
             let mut size = 0;
@@ -269,19 +273,26 @@ impl Codec {
     /// One finished output buffer — its bytes, info — or `None` after
     /// `timeout` with nothing ready. A format change is reported as an empty
     /// buffer with no flags, for the caller to re-read the format.
-    fn dequeue(&self, timeout: Duration) -> Option<(Vec<u8>, sys::AMediaCodecBufferInfo)> {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Encode`] once the codec has stopped working: a picture bigger
+    /// than it takes, say. Asked again it only fails again.
+    fn dequeue(&self, timeout: Duration) -> Result<Option<(Vec<u8>, sys::AMediaCodecBufferInfo)>> {
         let mut info = sys::AMediaCodecBufferInfo::default();
         let micros = i64::try_from(timeout.as_micros()).unwrap_or(i64::MAX);
 
         // SAFETY: a started codec and a live out-pointer.
         let index = unsafe { sys::AMediaCodec_dequeueOutputBuffer(self.codec, &mut info, micros) };
 
-        if index == sys::INFO_OUTPUT_FORMAT_CHANGED {
-            return Some((Vec::new(), sys::AMediaCodecBufferInfo::default()));
+        if index == sys::INFO_TRY_AGAIN_LATER {
+            return Ok(None);
+        }
+        if index == sys::INFO_OUTPUT_FORMAT_CHANGED || index == sys::INFO_OUTPUT_BUFFERS_CHANGED {
+            return Ok(Some((Vec::new(), sys::AMediaCodecBufferInfo::default())));
         }
         if index < 0 {
-            // Try again later, or buffers changed: nothing to hand on.
-            return (index != sys::INFO_TRY_AGAIN_LATER).then(|| (Vec::new(), sys::AMediaCodecBufferInfo::default()));
+            return Err(stopped(index));
         }
 
         let mut size = 0;
@@ -299,7 +310,7 @@ impl Codec {
             bytes
         };
 
-        Some((bytes, info))
+        Ok(Some((bytes, info)))
     }
 
     fn output_format(&self) -> Option<Format> {
@@ -384,6 +395,13 @@ fn check(status: sys::media_status_t, doing: &str) -> Result<()> {
     }
 }
 
+/// What a codec that no longer works says.
+fn stopped(status: isize) -> Error {
+    Error::Encode {
+        reason: format!("MediaCodec stopped: status {status}"),
+    }
+}
+
 /// H.264 through MediaCodec, to §15's spec.
 pub struct MediaCodecEncoder {
     codec: Codec,
@@ -414,7 +432,16 @@ impl MediaCodecEncoder {
             });
         }
 
-        let codec = Codec::open(true, config.hardware).map_err(|error| Error::NoEncoder {
+        // The device's own encoder may refuse a size, or have nothing left
+        // while a big picture is being decoded: Google's takes over.
+        match Self::on(config, config.hardware) {
+            Err(refused) if config.hardware == Hardware::Prefer => Self::on(config, Hardware::Off).map_err(|_| refused),
+            opened => opened,
+        }
+    }
+
+    fn on(config: &EncoderConfig, hardware: Hardware) -> Result<Self> {
+        let codec = Codec::open(true, hardware).map_err(|error| Error::NoEncoder {
             encoding: Encoding::H264,
             remedy: error.to_string(),
         })?;
@@ -465,10 +492,10 @@ impl MediaCodecEncoder {
     }
 
     /// Takes whatever output is ready, waiting up to `timeout` for the first.
-    fn take_output(&mut self, timeout: Duration) {
+    fn take_output(&mut self, timeout: Duration) -> Result<()> {
         let mut wait = timeout;
 
-        while let Some((bytes, info)) = self.codec.dequeue(wait) {
+        while let Some((bytes, info)) = self.codec.dequeue(wait)? {
             wait = Duration::ZERO;
 
             if info.flags & sys::BUFFER_FLAG_END_OF_STREAM != 0 {
@@ -508,6 +535,8 @@ impl MediaCodecEncoder {
                 break;
             }
         }
+
+        Ok(())
     }
 
     /// NV12 laid out the way the codec's input buffer wants it.
@@ -570,21 +599,21 @@ impl Encoder for MediaCodecEncoder {
         let data = self.layout(frame)?;
 
         while !self.codec.try_queue(&data, frame.pts(), 0)? {
-            self.take_output(Duration::from_millis(10));
+            self.take_output(Duration::from_millis(10))?;
         }
 
-        self.take_output(Duration::ZERO);
+        self.take_output(Duration::ZERO)?;
         Ok(std::mem::take(&mut self.packets))
     }
 
     fn finish(&mut self) -> Result<Vec<Packet>> {
         while !self.codec.try_queue(&[], Duration::ZERO, sys::BUFFER_FLAG_END_OF_STREAM)? {
-            self.take_output(Duration::from_millis(10));
+            self.take_output(Duration::from_millis(10))?;
         }
 
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !self.finished && std::time::Instant::now() < deadline {
-            self.take_output(Duration::from_millis(50));
+            self.take_output(Duration::from_millis(50))?;
         }
 
         Ok(std::mem::take(&mut self.packets))
@@ -594,6 +623,11 @@ impl Encoder for MediaCodecEncoder {
 /// H.264 through MediaCodec's decoder, into NV12 or I420.
 pub struct MediaCodecDecoder {
     codec: Codec,
+    config: DecoderConfig,
+    /// Until the first picture comes out: what went in, so Google's decoder
+    /// can take over from one that opened and then gave up. `None` after that,
+    /// or where software was not asked for.
+    fed: Option<Vec<(Vec<u8>, Duration)>>,
     nal_length_size: usize,
     width: u32,
     height: u32,
@@ -619,6 +653,13 @@ impl MediaCodecDecoder {
     /// [`Error::NoDecoder`] for anything but H.264, or a device without the
     /// codec asked for; [`Error::Decode`] for a track without parameter sets.
     pub fn new(config: &DecoderConfig, hardware: Hardware) -> Result<Self> {
+        match Self::on(config, hardware) {
+            Err(refused) if hardware == Hardware::Prefer => Self::on(config, Hardware::Off).map_err(|_| refused),
+            opened => opened,
+        }
+    }
+
+    fn on(config: &DecoderConfig, hardware: Hardware) -> Result<Self> {
         if config.encoding != Encoding::H264 {
             return Err(Error::NoDecoder {
                 encoding: config.encoding,
@@ -654,7 +695,9 @@ impl MediaCodecDecoder {
         })?;
 
         Ok(MediaCodecDecoder {
+            fed: (hardware == Hardware::Prefer).then(Vec::new),
             codec,
+            config: config.clone(),
             nal_length_size: avc.nal_length_size,
             width: config.width,
             height: config.height,
@@ -667,6 +710,31 @@ impl MediaCodecDecoder {
             ready: VecDeque::new(),
             finished: false,
         })
+    }
+
+    fn feed(&mut self, data: &[u8], pts: Duration) -> Result<()> {
+        while !self.codec.try_queue(data, pts, 0)? {
+            self.take_output(Duration::from_millis(10))?;
+        }
+        self.take_output(Duration::ZERO)
+    }
+
+    /// Google's decoder in place of this one, up to where it had got — or
+    /// `failed` again, where a picture already came out or it cannot either.
+    fn switch(&mut self, failed: Error) -> Result<()> {
+        let failed = Error::Decode {
+            encoding: Encoding::H264,
+            reason: format!("this device cannot decode a {}×{} video ({failed})", self.width, self.height),
+        };
+        let Some(fed) = self.fed.take() else { return Err(failed) };
+        let Ok(mut other) = Self::on(&self.config, Hardware::Off) else { return Err(failed) };
+        for (data, pts) in &fed {
+            if other.feed(data, *pts).is_err() {
+                return Err(failed);
+            }
+        }
+        *self = other;
+        Ok(())
     }
 
     /// Re-reads the layout after the codec announced a new output format.
@@ -705,7 +773,7 @@ impl MediaCodecDecoder {
     fn take_output(&mut self, timeout: Duration) -> Result<()> {
         let mut wait = timeout;
 
-        while let Some((bytes, info)) = self.codec.dequeue(wait) {
+        while let Some((bytes, info)) = self.codec.dequeue(wait)? {
             wait = Duration::ZERO;
 
             if info.flags & sys::BUFFER_FLAG_END_OF_STREAM != 0 {
@@ -775,12 +843,20 @@ impl Decoder for MediaCodecDecoder {
     fn decode(&mut self, packet: &Packet) -> Result<Option<Frame>> {
         if !packet.is_empty() {
             let annex_b = length_prefixed_to_annex_b(&packet.data, self.nal_length_size)?;
-            while !self.codec.try_queue(&annex_b, packet.pts, 0)? {
-                self.take_output(Duration::from_millis(10))?;
+            let went = self.feed(&annex_b, packet.pts);
+            if let Some(fed) = &mut self.fed {
+                fed.push((annex_b, packet.pts));
             }
+            if let Err(failed) = went {
+                self.switch(failed)?;
+            }
+        } else {
+            self.take_output(Duration::ZERO)?;
         }
 
-        self.take_output(Duration::ZERO)?;
+        if !self.ready.is_empty() {
+            self.fed = None;
+        }
         Ok(self.ready.pop_front())
     }
 
@@ -800,6 +876,9 @@ impl Decoder for MediaCodecDecoder {
     fn reset(&mut self) -> Result<()> {
         self.ready.clear();
         self.finished = false;
+        if let Some(fed) = &mut self.fed {
+            fed.clear();
+        }
         self.codec.flush()
     }
 

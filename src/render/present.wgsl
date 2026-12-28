@@ -148,6 +148,8 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         moved = vec2<f32>(0.5) + (moved - vec2<f32>(0.5)) / max(progress, 0.01);
     }
 
+    let boxed = step(0.0, moved.x) * step(moved.x, 1.0) * step(0.0, moved.y) * step(moved.y, 1.0);
+
     // Tiling repeats the picture within its box before the transform.
     if settings.extra.x > 1.0 || settings.extra.y > 1.0 {
         moved = fract(moved * settings.extra.xy);
@@ -170,6 +172,7 @@ fn fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         * step(coordinates.x, 1.0)
         * step(0.0, coordinates.y)
         * step(coordinates.y, 1.0)
+        * boxed
         * visible_w;
 
     // One source pixel, in texture coordinates.

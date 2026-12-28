@@ -239,6 +239,15 @@ impl Follower {
         }
     }
 
+    /// Resumes from wherever the clip is once the master reaches
+    /// `master_position`, standing still until then. In the past, it goes on
+    /// from now: a late resume skips nothing.
+    pub fn play_at(&mut self, master_position: Duration) {
+        if self.master_at.is_none() {
+            self.master_at = Some(master_position.max(self.master.position()));
+        }
+    }
+
     /// Stops, keeping the position.
     pub fn pause(&mut self) {
         if self.master_at.is_some() {
@@ -611,6 +620,26 @@ mod tests {
         master.set(Duration::from_secs(9));
         assert!(clip.is_due());
         assert_eq!(clip.position(), Duration::from_secs(1));
+    }
+
+    /// Going on together with a sound scheduled for later on the master.
+    #[test]
+    fn a_clip_resumed_at_a_point_on_the_master_stands_still_until_then() {
+        let master = Arc::new(HandClock::default());
+        let mut clip = Follower::new(master.clone());
+        clip.play();
+        master.set(Duration::from_secs(3));
+        clip.pause();
+
+        master.set(Duration::from_secs(5));
+        clip.play_at(Duration::from_secs(6));
+        assert_eq!(clip.position(), Duration::from_secs(3));
+        master.set(Duration::from_secs(7));
+        assert_eq!(clip.position(), Duration::from_secs(4));
+
+        clip.pause();
+        clip.play_at(Duration::from_secs(1));
+        assert_eq!(clip.position(), Duration::from_secs(4), "a late resume skips nothing");
     }
 
     #[test]

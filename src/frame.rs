@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use crate::color::ColorSpace;
 use crate::error::{Error, Result};
+use crate::media::Rotation;
 
 /// How the samples are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -298,6 +299,68 @@ impl Frame {
         }
     }
 
+    /// The picture turned as [`TrackInfo::rotation`](crate::media::TrackInfo::rotation) asks, in
+    /// the same format. A copy of the samples, except for [`Rotation::None`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::BadFrame`] if the turned picture does not fit in memory.
+    pub fn rotated(&self, rotation: Rotation) -> Result<Self> {
+        // Rows and columns are walked in squares this size, so a column stays in the cache.
+        const TILE: u32 = 32;
+
+        if rotation == Rotation::None {
+            return Ok(self.clone());
+        }
+
+        let (width, height) = if rotation.is_transposed() { (self.height, self.width) } else { (self.width, self.height) };
+        let (planes, size) = packed_layout(self.format, width, height)?;
+        let mut data = vec![0; size];
+
+        for (index, plane) in planes.iter().enumerate() {
+            let layout = |width, height| self.format.plane_dimensions(index, width, height).expect("index is below the plane count");
+            let (from_width, from_height) = layout(self.width, self.height);
+            let (to_width, to_height) = layout(width, height);
+            let (across, down) = if index == 0 { (0, 0) } else { self.format.chroma_shift() };
+            let unit = self.format.samples_per_pixel(index) * self.format.bytes_per_sample();
+            let source = self.plane_data(index).ok_or_else(|| Error::BadFrame { reason: format!("plane {index} is not all there") })?;
+            let stride = self.planes[index].stride;
+
+            // By way of whole pixels: 4:2:2 has other proportions once it is turned.
+            let from = |x: u32, y: u32| {
+                let (px, py) = ((x << across).min(width - 1), (y << down).min(height - 1));
+                let (px, py) = match rotation {
+                    Rotation::None => (px, py),
+                    Rotation::Quarter => (py, self.height - 1 - px),
+                    Rotation::Half => (self.width - 1 - px, self.height - 1 - py),
+                    Rotation::ThreeQuarters => (self.width - 1 - py, px),
+                };
+                let (sx, sy) = ((px >> across).min(from_width - 1), (py >> down).min(from_height - 1));
+                sy as usize * stride + sx as usize * unit
+            };
+
+            for top in (0..to_height).step_by(TILE as usize) {
+                for left in (0..to_width).step_by(TILE as usize) {
+                    let right = (left + TILE).min(to_width);
+                    for y in top..(top + TILE).min(to_height) {
+                        let first = from(left, y);
+                        // Along a row the source moves by the same amount each time.
+                        let step = if left + 1 < right { from(left + 1, y) as isize - first as isize } else { 0 };
+                        let row = plane.offset + y as usize * plane.stride;
+                        let out = &mut data[row + left as usize * unit..row + right as usize * unit];
+                        match unit {
+                            1 => gather::<1>(source, first, step, out),
+                            2 => gather::<2>(source, first, step, out),
+                            _ => gather::<4>(source, first, step, out),
+                        }
+                    }
+                }
+            }
+        }
+
+        Frame::packed(width, height, self.format, self.color, self.pts, data)
+    }
+
     /// Where each plane is.
     pub fn planes(&self) -> &[Plane] {
         &self.planes
@@ -346,6 +409,15 @@ impl Frame {
     /// ceiling.
     pub fn byte_len(&self) -> usize {
         self.data.len()
+    }
+}
+
+/// Fills `out` with `N`-byte samples taken from `source` at `first`, then every `step` bytes.
+fn gather<const N: usize>(source: &[u8], first: usize, step: isize, out: &mut [u8]) {
+    let mut at = first;
+    for sample in out.as_chunks_mut::<N>().0 {
+        sample.copy_from_slice(&source[at..at + N]);
+        at = at.wrapping_add_signed(step);
     }
 }
 

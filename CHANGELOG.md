@@ -5,6 +5,29 @@ as it lands (see `.claude/CLAUDE.md` in the sibling crates for the habit).
 
 **Done**
 
+- **What Crop or Zoom cuts away stays cut away.** The shader only hid pixels outside the picture itself,
+  so a cropped, zoomed or tiled picture smaller than its area (letterboxed, or picture in picture)
+  went on past its box and showed the part that was cut.
+
+- **Android: a video the device's own codec refuses goes to Google's software one.** A 4K video could
+  not be transcoded on a phone whose encoder had nothing left beside a 4K decoder, and very small
+  videos were refused too.
+- **Android: a codec that stops working says so.** It was asked again for ever, so a video bigger
+  than the device decodes hung the import.
+
+- **A looping video can start part-way through its loop.** `Clip::first_from(position)` starts only
+  the first pass there, picture and soundtrack; later passes start at the in point.
+- **Resume at a moment.** `Controls::resume_at(id, position)` lets a held clip go on when the
+  engine's timeline gets to `position`, so it goes on together with a sound scheduled for then.
+
+- **Playback can be told not to use hardware decoders.** `decode::set_playback_hardware(Hardware)`
+  sets what `decode::open` asks for, so every clip opened afterwards follows it.
+
+- **Phone videos come out the right way up.** The MP4 and MOV demuxer reads the track header's
+  matrix into `TrackInfo::rotation`, which was always `None` before. `VideoSource` and the
+  transcoder turn the pictures (`Frame::rotated`), so a transcoded file needs no matrix. Mirror
+  images are left as they are.
+
 - **First-frame and fade-out without polling (0.3.15).** `Controls::wait_first_frame(id,
   timeout)` and `Controls::on_first_frame(id, then)` report when a clip's first picture goes
   up (or it ends without one). `Controls::fade_out(id, over)` fades picture and soundtrack to
