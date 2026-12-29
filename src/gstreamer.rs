@@ -129,6 +129,21 @@ mod sys {
         pub reserved: [*mut c_void; 4],
     }
 
+    #[repr(C)]
+    pub struct GstVideoMeta {
+        pub meta_flags: u32,
+        pub meta_info: *const c_void,
+        pub buffer: *mut c_void,
+        pub flags: u32,
+        pub format: u32,
+        pub id: i32,
+        pub width: u32,
+        pub height: u32,
+        pub n_planes: u32,
+        pub offset: [usize; 4],
+        pub stride: [i32; 4],
+    }
+
     pub const CLOCK_TIME_NONE: u64 = u64::MAX;
     pub const STATE_NULL: i32 = 1;
     pub const STATE_PLAYING: i32 = 4;
@@ -171,6 +186,7 @@ struct Api {
     object_get: unsafe extern "C" fn(*mut c_void, *const c_char, ...),
     error_free: unsafe extern "C" fn(*mut GError),
     free: unsafe extern "C" fn(*mut c_void),
+    buffer_get_video_meta: Option<unsafe extern "C" fn(*mut GstBuffer) -> *mut sys::GstVideoMeta>,
 }
 
 // SAFETY: plain function pointers into libraries that stay loaded for the life
@@ -212,6 +228,16 @@ fn load() -> std::result::Result<Api, String> {
         }};
     }
 
+    // SAFETY: a NUL-terminated name and symbol; a handle that is never closed.
+    let video_meta = unsafe {
+        let video = sys::dlopen(c"libgstvideo-1.0.so.0".as_ptr(), sys::RTLD_NOW | sys::RTLD_GLOBAL);
+        if video.is_null() {
+            std::ptr::null_mut()
+        } else {
+            sys::dlsym(video, c"gst_buffer_get_video_meta".as_ptr())
+        }
+    };
+
     let init_check: unsafe extern "C" fn(*mut i32, *mut c_void, *mut *mut GError) -> gboolean =
         symbol!(gst, "gst_init_check");
 
@@ -238,6 +264,9 @@ fn load() -> std::result::Result<Api, String> {
         object_get: symbol!(gobject, "g_object_get"),
         error_free: symbol!(glib, "g_error_free"),
         free: symbol!(glib, "g_free"),
+        // SAFETY: the symbol was looked up by its C name, and the field has the
+        // signature GStreamer's headers give it.
+        buffer_get_video_meta: (!video_meta.is_null()).then(|| unsafe { std::mem::transmute_copy(&video_meta) }),
     };
 
     let mut error = std::ptr::null_mut();
@@ -498,6 +527,33 @@ impl Sample {
         }
     }
 
+    fn planes(&self, count: usize) -> Option<Vec<Plane>> {
+        let get = self.api.buffer_get_video_meta?;
+
+        // SAFETY: the buffer belongs to the live sample, and the meta, if there
+        // is one, belongs to the buffer; only its fields are read.
+        unsafe {
+            let buffer = (self.api.sample_get_buffer)(self.sample);
+            if buffer.is_null() {
+                return None;
+            }
+
+            let meta = get(buffer);
+            if meta.is_null() || (*meta).n_planes as usize != count || count > 4 {
+                return None;
+            }
+
+            (0..count)
+                .map(|plane| {
+                    Some(Plane {
+                        offset: (*meta).offset[plane],
+                        stride: usize::try_from((*meta).stride[plane]).ok()?,
+                    })
+                })
+                .collect()
+        }
+    }
+
     /// When the buffer is due, if it says.
     fn pts(&self) -> Option<Duration> {
         // SAFETY: the buffer belongs to the live sample; only a field is read.
@@ -688,15 +744,17 @@ impl GStreamerDecoder {
         Ok(())
     }
 
-    fn pipeline(&self) -> &Pipeline {
-        self.pipeline.as_ref().expect("a decoder always has a pipeline once opened")
+    fn pipeline(&self) -> Result<&Pipeline> {
+        self.pipeline
+            .as_ref()
+            .ok_or_else(|| decode_error("no GStreamer decoder would start".to_string()))
     }
 
     /// Takes what has come out, waiting up to `timeout` for the first of it.
     fn take_output(&mut self, timeout: Duration) -> Result<()> {
         let mut wait = timeout;
 
-        while let Some(sample) = self.pipeline().pull(wait) {
+        while let Some(sample) = self.pipeline()?.pull(wait) {
             wait = Duration::ZERO;
 
             let format = match sample.string(c"format").as_deref() {
@@ -709,6 +767,7 @@ impl GStreamerDecoder {
             let (width, height) = (width.max(0) as u32, height.max(0) as u32);
 
             let (planes, size) = default_layout(format, width as usize, height as usize);
+            let planes = sample.planes(planes.len()).unwrap_or(planes);
             if bytes.len() < size {
                 return Err(Error::Decode {
                     encoding: Encoding::H264,
@@ -731,21 +790,29 @@ impl GStreamerDecoder {
     /// Fails over to the next decoder if this one refused the stream before
     /// showing anything; otherwise reports the refusal.
     fn check(&mut self) -> Result<()> {
-        let Some(reason) = self.pipeline().error() else {
+        let Some(reason) = self.pipeline()?.error() else {
             return Ok(());
         };
 
         let failed = self.elements[0].0;
         if let Some(packets) = self.replay.take() {
-            if self.elements.len() > 1 {
+            let was_ended = self.ended;
+
+            while self.elements.len() > 1 {
                 self.elements.remove(0);
-                if self.launch().is_ok() {
-                    for packet in &packets {
-                        self.pipeline().push(&packet.data, packet.pts, Some(packet.dts), None).map_err(decode_error)?;
-                    }
-                    self.replay = Some(packets);
-                    return Ok(());
+                if self.launch().is_err() {
+                    continue;
                 }
+
+                for packet in &packets {
+                    self.pipeline()?.push(&packet.data, packet.pts, Some(packet.dts), None).map_err(decode_error)?;
+                }
+                if was_ended {
+                    self.pipeline()?.end();
+                    self.ended = true;
+                }
+                self.replay = Some(packets);
+                return Ok(());
             }
         }
 
@@ -774,7 +841,7 @@ impl Decoder for GStreamerDecoder {
         }
 
         if !packet.is_empty() {
-            self.pipeline().push(&packet.data, packet.pts, Some(packet.dts), None).map_err(decode_error)?;
+            self.pipeline()?.push(&packet.data, packet.pts, Some(packet.dts), None).map_err(decode_error)?;
             if let Some(replay) = &mut self.replay {
                 replay.push(packet.clone());
             }
@@ -786,12 +853,12 @@ impl Decoder for GStreamerDecoder {
 
     fn flush(&mut self) -> Result<Vec<Frame>> {
         if !self.ended {
-            self.pipeline().end();
+            self.pipeline()?.end();
             self.ended = true;
         }
 
         let deadline = Instant::now() + DRAIN;
-        while !self.pipeline().is_finished() && Instant::now() < deadline {
+        while !self.pipeline()?.is_finished() && Instant::now() < deadline {
             self.take_output(Duration::from_millis(50))?;
         }
         self.take_output(Duration::ZERO)?;

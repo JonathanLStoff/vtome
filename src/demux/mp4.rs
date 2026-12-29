@@ -118,7 +118,10 @@ impl Mp4Demuxer {
             // The crate reports frame rate as a float; recovering the exact
             // ratio matters for the 1000/1001 rates, and everything else is
             // close enough to integer that rounding is safe.
-            let frame_rate = rational_from(track.frame_rate());
+            let frame_rate = rational_from(
+                f64::from(track.sample_count()) * f64::from(track.timescale())
+                    / track.trak.mdia.mdhd.duration as f64,
+            );
 
             let extra_data = parameter_sets(track);
             let (color, bit_depth) = stated_color(&extra_data, width, height);
@@ -137,7 +140,11 @@ impl Mp4Demuxer {
             ));
         }
 
-        let duration = reader.duration();
+        let duration = tracks
+            .iter()
+            .map(|track| track.duration)
+            .max()
+            .map_or(reader.duration(), |longest| longest.max(reader.duration()));
         let cursors = tracks
             .iter()
             .map(|track| Cursor {
@@ -303,7 +310,7 @@ impl Mp4Demuxer {
             let cursor = &mut self.cursors[index];
             cursor.next_sample += 1;
 
-            if packet.is_keyframe {
+            if packet.is_keyframe && sample_number > cursor.scanned_to {
                 cursor.keyframes.push((sample_number, packet.pts));
             }
 

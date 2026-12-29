@@ -723,6 +723,29 @@ fn upload_into(
             reason: format!("plane {index} is not where the frame says it is"),
         })?;
 
+        let stride = descriptor.stride.max(row_bytes);
+        let rows = || data.chunks(stride).map(|row| &row[..row.len().min(row_bytes)]);
+        let see_through = matches!(frame.format(), PixelFormat::Rgba8 | PixelFormat::Bgra8)
+            && rows().any(|row| row.chunks_exact(4).any(|pixel| pixel[3] != 255));
+
+        let premultiplied;
+        let data = if see_through {
+            let mut copy = data.to_vec();
+            for row in copy.chunks_mut(stride) {
+                let length = row.len().min(row_bytes);
+                for pixel in row[..length].chunks_exact_mut(4) {
+                    let alpha = u16::from(pixel[3]);
+                    for channel in &mut pixel[..3] {
+                        *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
+                    }
+                }
+            }
+            premultiplied = copy;
+            &premultiplied[..]
+        } else {
+            data
+        };
+
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,

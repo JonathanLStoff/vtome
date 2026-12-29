@@ -89,7 +89,8 @@ fn chroma_key(rgb: vec3<f32>) -> f32 {
 // so it can be called from the neighbour reads without uniformity rules.
 fn picture(coordinates: vec2<f32>) -> vec4<f32> {
     if settings.mode == MODE_RGBA {
-        return textureSampleLevel(plane0, texture_sampler, coordinates, 0.0);
+        let premultiplied = textureSampleLevel(plane0, texture_sampler, coordinates, 0.0);
+        return vec4<f32>(premultiplied.rgb / max(premultiplied.a, 0.0001), premultiplied.a);
     }
     var yuv: vec3<f32>;
     if settings.mode == MODE_PLANAR {

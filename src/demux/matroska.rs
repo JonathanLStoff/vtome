@@ -21,15 +21,15 @@ use crate::error::{Error, Result};
 use crate::identify::Container;
 use crate::media::{MediaInfo, Packet, Rational, Rotation, TrackInfo, TrackKind};
 
-use super::{color_from, demux_error, scaled, video_track};
+use super::{color_from, demux_error, video_track};
 
 /// One Matroska or WebM file.
 pub(super) struct MatroskaDemuxer {
     path: PathBuf,
     file: MatroskaFile<BufReader<Box<dyn crate::ReadSeek>>>,
     info: MediaInfo,
-    /// Ticks per second for every timestamp in the file.
-    timescale: u64,
+    /// Nanoseconds a tick, for every timestamp in the file.
+    scale: u64,
     /// Reused between packets: the crate fills a frame in place rather than
     /// allocating one, and taking its buffer keeps that true.
     scratch: MatroskaFrame,
@@ -49,7 +49,6 @@ impl MatroskaDemuxer {
         // Matroska timestamps are in units of this many nanoseconds — a
         // millisecond, almost always.
         let scale = file.info().timestamp_scale().get();
-        let timescale = 1_000_000_000 / scale.max(1);
 
         let duration = file
             .info()
@@ -60,7 +59,8 @@ impl MatroskaDemuxer {
         let mut tracks = Vec::new();
 
         for entry in file.tracks() {
-            let id = entry.track_number().get() as u32;
+            let id = u32::try_from(entry.track_number().get())
+                .map_err(|_| Error::demux(path, "a track number larger than vtome reads"))?;
             let codec_id = entry.codec_id().to_string();
             let extra_data = entry.codec_private().unwrap_or_default().to_vec();
 
@@ -90,8 +90,12 @@ impl MatroskaDemuxer {
                 continue;
             };
 
-            let width = video.pixel_width().get() as u32;
-            let height = video.pixel_height().get() as u32;
+            let (Ok(width), Ok(height)) = (
+                u32::try_from(video.pixel_width().get()),
+                u32::try_from(video.pixel_height().get()),
+            ) else {
+                return Err(Error::demux(path, "a picture larger than vtome reads"));
+            };
 
             let colour = video.colour();
             let bit_depth = colour
@@ -145,7 +149,7 @@ impl MatroskaDemuxer {
                 duration,
                 seekable: true,
             },
-            timescale,
+            scale,
             scratch: MatroskaFrame::default(),
         })
     }
@@ -187,19 +191,25 @@ impl super::Demuxer for MatroskaDemuxer {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
-        let more = self
-            .file
-            .next_frame(&mut self.scratch)
-            .map_err(|error| demux_error(&self.path, error))?;
+        let track_id = loop {
+            let more = self
+                .file
+                .next_frame(&mut self.scratch)
+                .map_err(|error| demux_error(&self.path, error))?;
 
-        if !more {
-            return Ok(None);
-        }
+            if !more {
+                return Ok(None);
+            }
 
-        let pts = scaled(self.scratch.timestamp, self.timescale);
+            if let Ok(track_id) = u32::try_from(self.scratch.track) {
+                break track_id;
+            }
+        };
+
+        let pts = Duration::from_nanos(self.scratch.timestamp.saturating_mul(self.scale));
 
         Ok(Some(Packet {
-            track_id: self.scratch.track as u32,
+            track_id,
             // Taking the buffer leaves an empty one behind for the next frame,
             // which is what the crate's in-place API is for.
             data: std::mem::take(&mut self.scratch.data),
@@ -217,7 +227,7 @@ impl super::Demuxer for MatroskaDemuxer {
     fn seek(&mut self, position: Duration) -> Result<()> {
         // The crate's seek takes the file's own timestamp units and lands on
         // the cue point at or before it, which is the keyframe rule already.
-        let ticks = (position.as_secs_f64() * self.timescale as f64) as u64;
+        let ticks = (position.as_nanos() / u128::from(self.scale.max(1))) as u64;
 
         self.file
             .seek(ticks)

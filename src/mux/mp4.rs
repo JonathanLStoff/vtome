@@ -10,9 +10,6 @@ use crate::bitstream::AvcConfig;
 use crate::error::{Error, Result};
 use crate::media::Packet;
 
-/// MP4's own clock for the whole file; tracks keep their own.
-const MOVIE_TIMESCALE: u32 = 1000;
-
 pub(super) struct Mp4Muxer<W: Storage> {
     /// The file's path, or what errors call a destination without one.
     path: PathBuf,
@@ -66,16 +63,6 @@ impl<W: Storage> Mp4Muxer<W> {
         let mut file = open()?;
         require_start(&mut file, path)?;
 
-        let config = ::mp4::Mp4Config {
-            major_brand: brand("isom"),
-            minor_version: 512,
-            compatible_brands: vec![brand("isom"), brand("iso2"), brand("avc1"), brand("mp41")],
-            timescale: MOVIE_TIMESCALE,
-        };
-
-        let mut writer = ::mp4::Mp4Writer::write_start(BufWriter::new(file), &config)
-            .map_err(|error| mp4_error(path, error))?;
-
         // 30000/1001 → 30000 ticks a second, 1001 a frame. A whole-number rate
         // gets a thousand ticks a frame, room for a timestamp that wanders.
         let rate = track.frame_rate;
@@ -84,6 +71,16 @@ impl<W: Storage> Mp4Muxer<W> {
         } else {
             rate.numerator.max(1).saturating_mul(1000)
         };
+
+        let config = ::mp4::Mp4Config {
+            major_brand: brand("isom"),
+            minor_version: 512,
+            compatible_brands: vec![brand("isom"), brand("iso2"), brand("avc1"), brand("mp41")],
+            timescale,
+        };
+
+        let mut writer = ::mp4::Mp4Writer::write_start(BufWriter::new(file), &config)
+            .map_err(|error| mp4_error(path, error))?;
 
         writer
             .add_track(&::mp4::TrackConfig {

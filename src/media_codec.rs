@@ -299,8 +299,8 @@ impl Codec {
         // SAFETY: an index the codec just handed out, released below.
         let bytes = unsafe {
             let buffer = sys::AMediaCodec_getOutputBuffer(self.codec, index as usize, &mut size);
-            let start = info.offset.max(0) as usize;
-            let length = (info.size.max(0) as usize).min(size.saturating_sub(start));
+            let start = (info.offset.max(0) as usize).min(size);
+            let length = (info.size.max(0) as usize).min(size - start);
             let bytes = if buffer.is_null() {
                 Vec::new()
             } else {
@@ -396,6 +396,16 @@ fn check(status: sys::media_status_t, doing: &str) -> Result<()> {
 }
 
 /// What a codec that no longer works says.
+fn stalled(since: std::time::Instant) -> Result<()> {
+    if since.elapsed() > Duration::from_secs(10) {
+        return Err(Error::Encode {
+            reason: "MediaCodec took no input for ten seconds".to_string(),
+        });
+    }
+
+    Ok(())
+}
+
 fn stopped(status: isize) -> Error {
     Error::Encode {
         reason: format!("MediaCodec stopped: status {status}"),
@@ -542,7 +552,7 @@ impl MediaCodecEncoder {
     /// NV12 laid out the way the codec's input buffer wants it.
     fn layout(&self, frame: &Frame) -> Result<Vec<u8>> {
         let nv12 = crate::scale::to_nv12(frame)?;
-        let mut data = vec![0_u8; self.stride * self.slice_height * 3 / 2];
+        let mut data = vec![0_u8; self.stride * self.slice_height + self.stride * self.slice_height.div_ceil(2)];
 
         for row in 0..self.height {
             let source = nv12.row(0, row).unwrap_or_default();
@@ -598,7 +608,9 @@ impl Encoder for MediaCodecEncoder {
 
         let data = self.layout(frame)?;
 
+        let began = std::time::Instant::now();
         while !self.codec.try_queue(&data, frame.pts(), 0)? {
+            stalled(began)?;
             self.take_output(Duration::from_millis(10))?;
         }
 
@@ -607,7 +619,9 @@ impl Encoder for MediaCodecEncoder {
     }
 
     fn finish(&mut self) -> Result<Vec<Packet>> {
+        let began = std::time::Instant::now();
         while !self.codec.try_queue(&[], Duration::ZERO, sys::BUFFER_FLAG_END_OF_STREAM)? {
+            stalled(began)?;
             self.take_output(Duration::from_millis(10))?;
         }
 
@@ -629,6 +643,8 @@ pub struct MediaCodecDecoder {
     /// or where software was not asked for.
     fed: Option<Vec<(Vec<u8>, Duration)>>,
     nal_length_size: usize,
+    parameter_sets: Vec<u8>,
+    send_parameter_sets: bool,
     width: u32,
     height: u32,
     color: ColorSpace,
@@ -699,6 +715,8 @@ impl MediaCodecDecoder {
             codec,
             config: config.clone(),
             nal_length_size: avc.nal_length_size,
+            parameter_sets: [sps, pps].concat(),
+            send_parameter_sets: false,
             width: config.width,
             height: config.height,
             color: config.color,
@@ -713,7 +731,9 @@ impl MediaCodecDecoder {
     }
 
     fn feed(&mut self, data: &[u8], pts: Duration) -> Result<()> {
+        let began = std::time::Instant::now();
         while !self.codec.try_queue(data, pts, 0)? {
+            stalled(began)?;
             self.take_output(Duration::from_millis(10))?;
         }
         self.take_output(Duration::ZERO)
@@ -842,7 +862,10 @@ impl Decoder for MediaCodecDecoder {
 
     fn decode(&mut self, packet: &Packet) -> Result<Option<Frame>> {
         if !packet.is_empty() {
-            let annex_b = length_prefixed_to_annex_b(&packet.data, self.nal_length_size)?;
+            let mut annex_b = length_prefixed_to_annex_b(&packet.data, self.nal_length_size)?;
+            if std::mem::take(&mut self.send_parameter_sets) {
+                annex_b.splice(0..0, self.parameter_sets.iter().copied());
+            }
             let went = self.feed(&annex_b, packet.pts);
             if let Some(fed) = &mut self.fed {
                 fed.push((annex_b, packet.pts));
@@ -861,7 +884,9 @@ impl Decoder for MediaCodecDecoder {
     }
 
     fn flush(&mut self) -> Result<Vec<Frame>> {
+        let began = std::time::Instant::now();
         while !self.codec.try_queue(&[], Duration::ZERO, sys::BUFFER_FLAG_END_OF_STREAM)? {
+            stalled(began)?;
             self.take_output(Duration::from_millis(10))?;
         }
 
@@ -879,6 +904,7 @@ impl Decoder for MediaCodecDecoder {
         if let Some(fed) = &mut self.fed {
             fed.clear();
         }
+        self.send_parameter_sets = true;
         self.codec.flush()
     }
 

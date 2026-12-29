@@ -30,9 +30,10 @@
 
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::core::{Interface, GUID};
+use windows::Win32::Foundation::{ERROR_TIMEOUT, E_FAIL};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
 use windows::Win32::System::Variant::VARIANT;
@@ -45,6 +46,8 @@ use crate::error::{Error, Result};
 use crate::frame::{Frame, PixelFormat, Plane};
 use crate::identify::Encoding;
 use crate::media::Packet;
+
+const EVENT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Media Foundation counts time in 100-nanosecond ticks.
 fn ticks(time: Duration) -> i64 {
@@ -114,6 +117,7 @@ struct Transform {
     hardware: bool,
     /// Inputs an asynchronous MFT has asked for and not yet been given.
     wanted: u32,
+    output: GUID,
 }
 
 // SAFETY: MFTs are free-threaded COM objects; `&mut self` on every call keeps
@@ -121,16 +125,10 @@ struct Transform {
 unsafe impl Send for Transform {}
 
 impl Transform {
-    /// The first MFT of `category` that turns `input` into `output`, as
-    /// `hardware` allows: hardware tried first under `Prefer`, only under
-    /// `Require`, never under `Off`.
-    fn find(category: GUID, input: GUID, output: GUID, hardware: Hardware) -> Result<Self> {
-        Self::find_among(category, input, output, passes_for(hardware), hardware)
-    }
-
-    /// As [`Transform::find`], over an explicit list of passes. The encoder walks the passes
-    /// itself, a whole attempt at a time, because an MFT that activates may still refuse the
-    /// configuration that follows; `hardware` here only words the error.
+    /// The first MFT of `category` that turns `input` into `output`, over an explicit list of
+    /// passes. The encoder and the decoder walk the passes themselves, a whole attempt at a
+    /// time, because an MFT that activates may still refuse the configuration that follows;
+    /// `hardware` here only words the error.
     fn find_among(
         category: GUID,
         input: GUID,
@@ -139,6 +137,8 @@ impl Transform {
         hardware: Hardware,
     ) -> Result<Self> {
         ensure_started()?;
+
+        let wanted_output = output;
 
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
@@ -199,6 +199,7 @@ impl Transform {
                     events,
                     hardware: in_hardware,
                     wanted: 0,
+                    output: wanted_output,
                 });
             }
         }
@@ -266,11 +267,8 @@ impl Transform {
 
         if self.events.is_some() {
             // Until the MFT says it has nothing more.
-            while let Some(events) = &self.events {
-                // SAFETY: a live event generator; blocking is what is wanted.
-                let event = unsafe { events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))? };
-                // SAFETY: a live event.
-                match MF_EVENT_TYPE(unsafe { event.GetType()? } as i32) {
+            while let Some(kind) = self.event(true)? {
+                match kind {
                     METransformHaveOutput => {
                         self.pull(&mut outputs)?;
                     }
@@ -298,25 +296,11 @@ impl Transform {
     /// Handles one event of an asynchronous MFT. `false` when there was none
     /// waiting and `block` was not asked for.
     fn next_event(&mut self, block: bool, outputs: &mut Vec<IMFSample>) -> windows::core::Result<bool> {
-        let Some(events) = &self.events else {
+        let Some(kind) = self.event(block)? else {
             return Ok(false);
         };
 
-        let flags = if block {
-            MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)
-        } else {
-            MF_EVENT_FLAG_NO_WAIT
-        };
-
-        // SAFETY: a live event generator.
-        let event = match unsafe { events.GetEvent(flags) } {
-            Ok(event) => event,
-            Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(false),
-            Err(error) => return Err(error),
-        };
-
-        // SAFETY: a live event.
-        match MF_EVENT_TYPE(unsafe { event.GetType()? } as i32) {
+        match kind {
             METransformNeedInput => self.wanted += 1,
             METransformHaveOutput => {
                 self.pull(outputs)?;
@@ -325,6 +309,52 @@ impl Transform {
         }
 
         Ok(true)
+    }
+
+    fn event(&self, block: bool) -> windows::core::Result<Option<MF_EVENT_TYPE>> {
+        let Some(events) = &self.events else {
+            return Ok(None);
+        };
+
+        let started = Instant::now();
+
+        loop {
+            // SAFETY: a live event generator.
+            match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                Ok(event) => {
+                    // SAFETY: a live event.
+                    let (kind, status) = unsafe { (MF_EVENT_TYPE(event.GetType()? as i32), event.GetStatus()?) };
+                    status.ok()?;
+
+                    if kind == MEError {
+                        return Err(windows::core::Error::new(E_FAIL, "the transform reported an error"));
+                    }
+
+                    return Ok(Some(kind));
+                }
+                Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => {
+                    if !block {
+                        return Ok(None);
+                    }
+
+                    let waited = started.elapsed();
+
+                    if waited > EVENT_TIMEOUT {
+                        return Err(windows::core::Error::new(
+                            ERROR_TIMEOUT.to_hresult(),
+                            "the transform sent no event for ten seconds",
+                        ));
+                    }
+
+                    if waited < Duration::from_millis(1) {
+                        std::thread::yield_now();
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     /// One `ProcessOutput`. `false` once the MFT needs more input. A changed
@@ -385,7 +415,7 @@ impl Transform {
             // which ends the search.
             let offered = unsafe { self.mft.GetOutputAvailableType(0, index)? };
             // SAFETY: a live media type.
-            if unsafe { offered.GetGUID(&MF_MT_SUBTYPE)? } == MFVideoFormat_NV12 {
+            if unsafe { offered.GetGUID(&MF_MT_SUBTYPE)? } == self.output {
                 // SAFETY: as above.
                 return unsafe { self.mft.SetOutputType(0, &offered, 0) };
             }
@@ -823,18 +853,42 @@ impl MediaFoundationDecoder {
         }
 
         let avc = AvcConfig::parse(&config.extra_data)?;
+        let mut refusal = None;
 
-        let transform = Transform::find(
-            MFT_CATEGORY_VIDEO_DECODER,
-            MFVideoFormat_H264,
-            MFVideoFormat_NV12,
-            hardware,
-        )
-        .map_err(|error| Error::NoDecoder {
+        for &in_hardware in passes_for(hardware) {
+            let found = Transform::find_among(
+                MFT_CATEGORY_VIDEO_DECODER,
+                MFVideoFormat_H264,
+                MFVideoFormat_NV12,
+                &[in_hardware],
+                hardware,
+            )
+            .map_err(|error| Error::NoDecoder {
+                encoding: Encoding::H264,
+                remedy: error.to_string(),
+            });
+
+            let transform = match found {
+                Ok(transform) => transform,
+                Err(error) => {
+                    refusal = Some(error);
+                    continue;
+                }
+            };
+
+            match Self::configured(transform, config, &avc) {
+                Ok(decoder) => return Ok(decoder),
+                Err(error) => refusal = Some(error),
+            }
+        }
+
+        Err(refusal.unwrap_or_else(|| Error::NoDecoder {
             encoding: Encoding::H264,
-            remedy: error.to_string(),
-        })?;
+            remedy: "Media Foundation has no H.264 decoder here".to_string(),
+        }))
+    }
 
+    fn configured(transform: Transform, config: &DecoderConfig, avc: &AvcConfig) -> Result<Self> {
         // SAFETY: a fresh media type handed to a live MFT.
         unsafe {
             let input = MFCreateMediaType().map_err(|e| decode_failed("making a type", e))?;

@@ -370,35 +370,45 @@ impl<R: Runtime> TauriVtome<R> {
         let plans = engine::plan(&outputs, &backgrounds, &self.excluded, &attached, &self.shared)?;
 
         let (gpu, screens) = self.open(&plans)?;
-        let mut core = Core::new(
+
+        let period = Duration::from_secs_f64(1.0 / self.frame_rate);
+        let controls = self.controls.clone();
+
+        let engine = Core::new(
             gpu,
             &plans,
             screens,
             commands,
             Arc::clone(&self.shared),
             &audio,
-        )?;
+        )
+        .and_then(|mut core| {
+            std::thread::Builder::new()
+                .name("vtome".to_string())
+                .spawn(move || {
+                    let failure = run(&mut core, period).err();
 
-        let period = Duration::from_secs_f64(1.0 / self.frame_rate);
-        let controls = self.controls.clone();
+                    // Surfaces before windows: a surface outliving its window is
+                    // drawing into something that is gone.
+                    for window in core.into_screens().into_iter().map(Screen::into_window) {
+                        let _ = window.destroy();
+                    }
 
-        let engine = std::thread::Builder::new()
-            .name("vtome".to_string())
-            .spawn(move || {
-                let failure = run(&mut core, period).err();
+                    controls.close();
+                    failure
+                })
+                .map_err(|error| Error::Render {
+                    reason: format!("the engine thread would not start: {error}"),
+                })
+        });
 
-                // Surfaces before windows: a surface outliving its window is
-                // drawing into something that is gone.
-                for window in core.into_screens().into_iter().map(Screen::into_window) {
-                    let _ = window.destroy();
-                }
-
-                controls.close();
-                failure
-            })
-            .map_err(|error| Error::Render {
-                reason: format!("the engine thread would not start: {error}"),
-            })?;
+        let engine = match engine {
+            Ok(engine) => engine,
+            Err(error) => {
+                destroy_windows(&self.windows);
+                return Err(error);
+            }
+        };
 
         *self.engine.lock().unwrap_or_else(PoisonError::into_inner) = Some(engine);
 
@@ -417,13 +427,12 @@ impl<R: Runtime> TauriVtome<R> {
     pub fn close(&self) -> Result<()> {
         self.controls.close();
 
-        for (monitor, _) in lock(&self.windows).drain(..) {
-            tauri_native::forget(&label(&monitor));
-        }
-
         let engine = self.engine.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let joined = engine.map(JoinHandle::join);
 
-        match engine.map(JoinHandle::join) {
+        destroy_windows(&self.windows);
+
+        match joined {
             Some(Ok(Some(error))) => Err(error),
             Some(Err(_)) => Err(Error::Render {
                 reason: "the engine thread panicked".to_string(),
@@ -444,6 +453,7 @@ impl<R: Runtime> TauriVtome<R> {
         };
         let plans: Vec<Planned> = plans.to_vec();
         let windows = Arc::clone(&self.windows);
+        let unclaimed = Arc::clone(&self.windows);
 
         let job = move || open_on_main_thread(&app, &plans, &options, &windows);
 
@@ -455,7 +465,10 @@ impl<R: Runtime> TauriVtome<R> {
 
         self.app
             .run_on_main_thread(move || {
-                let _ = reply.send(job());
+                if let Err(unsent) = reply.send(job()) {
+                    drop(unsent);
+                    destroy_windows(&unclaimed);
+                }
             })
             .map_err(|error| Error::Render {
                 reason: format!("Tauri would not run on its main thread: {error}"),
@@ -539,12 +552,37 @@ fn open_on_main_thread<R: Runtime>(
     options: &WindowOptions<R>,
     opened: &Mutex<Vec<(String, tauri::Window<R>)>>,
 ) -> Result<(Gpu, Vec<Screen<tauri::Window<R>>>)> {
-    let windows = plans
-        .iter()
-        .map(|plan| window(app, plan, options))
-        .collect::<Result<Vec<_>>>()?;
+    let screens = open_screens(app, plans, options, opened);
 
-    *lock(opened) = plans.iter().map(|plan| plan.monitor.clone()).zip(windows.iter().cloned()).collect();
+    if screens.is_err() {
+        destroy_windows(opened);
+    }
+
+    screens
+}
+
+fn destroy_windows<R: Runtime>(opened: &Mutex<Vec<(String, tauri::Window<R>)>>) {
+    let windows: Vec<_> = lock(opened).drain(..).collect();
+
+    for (monitor, window) in windows {
+        tauri_native::forget(&label(&monitor));
+        let _ = window.destroy();
+    }
+}
+
+fn open_screens<R: Runtime>(
+    app: &AppHandle<R>,
+    plans: &[Planned],
+    options: &WindowOptions<R>,
+    opened: &Mutex<Vec<(String, tauri::Window<R>)>>,
+) -> Result<(Gpu, Vec<Screen<tauri::Window<R>>>)> {
+    let mut windows = Vec::with_capacity(plans.len());
+
+    for plan in plans {
+        let window = window(app, plan, options)?;
+        lock(opened).push((plan.monitor.clone(), window.clone()));
+        windows.push(window);
+    }
 
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
         Box::new(windows[0].clone()),
@@ -608,30 +646,38 @@ fn window<R: Runtime>(
 
     let window = builder.build().map_err(tauri_error)?;
 
-    window
-        .set_position(PhysicalPosition::new(plan.x, plan.y))
-        .map_err(tauri_error)?;
-    window
-        .set_size(PhysicalSize::new(plan.width, plan.height))
-        .map_err(tauri_error)?;
+    let arranged = (|| -> Result<()> {
+        window
+            .set_position(PhysicalPosition::new(plan.x, plan.y))
+            .map_err(tauri_error)?;
+        window
+            .set_size(PhysicalSize::new(plan.width, plan.height))
+            .map_err(tauri_error)?;
 
-    #[cfg(target_os = "macos")]
-    see_through(&window)?;
+        #[cfg(target_os = "macos")]
+        see_through(&window)?;
 
-    if options.cover_menu_bar {
-        tauri_native::cover_menu_bar(&window)?;
+        if options.cover_menu_bar {
+            tauri_native::cover_menu_bar(&window)?;
+        }
+
+        if options.click_through {
+            window.set_ignore_cursor_events(true).map_err(tauri_error)?;
+        }
+
+        if let Some(on_click) = &options.right_click {
+            let (on_click, monitor, clicked) = (Arc::clone(on_click), plan.monitor.clone(), window.clone());
+            tauri_native::watch_right_clicks(&window, &label, Arc::new(move || on_click(&monitor, &clicked)))?;
+        }
+
+        window.show().map_err(tauri_error)
+    })();
+
+    if let Err(error) = arranged {
+        tauri_native::forget(&label);
+        let _ = window.destroy();
+        return Err(error);
     }
-
-    if options.click_through {
-        window.set_ignore_cursor_events(true).map_err(tauri_error)?;
-    }
-
-    if let Some(on_click) = &options.right_click {
-        let (on_click, monitor, clicked) = (Arc::clone(on_click), plan.monitor.clone(), window.clone());
-        tauri_native::watch_right_clicks(&window, &label, Arc::new(move || on_click(&monitor, &clicked)))?;
-    }
-
-    window.show().map_err(tauri_error)?;
 
     Ok(window)
 }
